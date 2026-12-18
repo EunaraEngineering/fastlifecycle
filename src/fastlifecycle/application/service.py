@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from copy import deepcopy
 from typing import TypeVar
 
 from fastlifecycle.domain.entity import (
@@ -85,7 +86,7 @@ class FastLifecycle:
                 expected=required_version,
                 actual=current_version,
             )
-        source_state = entity.__dict__["state"]
+        source_state = deepcopy(entity.__dict__["state"])
         if trigger.sources and source_state not in trigger.sources:
             raise InvalidStateError(
                 entity_type=type_name,
@@ -95,7 +96,11 @@ class FastLifecycle:
                 actual=source_state,
             )
         await validate_guards(entity, trigger)
-        method = trigger.function.__get__(entity, entity_type)
+        if "state" not in entity.__dict__ or entity.__dict__["state"] != source_state:
+            raise InvalidTriggerDecisionError(
+                f"Guard for trigger {trigger.name!r} modified state directly."
+            )
+        method = trigger._function.__get__(entity, entity_type)
         decision = await self._execution.run(method, **inputs)
         if not isinstance(decision, TriggerDecision):
             raise InvalidTriggerDecisionError(
@@ -105,7 +110,7 @@ class FastLifecycle:
             raise InvalidTriggerDecisionError(
                 f"Trigger {trigger.name!r} must provide a non-empty outcome."
             )
-        if entity.__dict__["state"] != source_state:
+        if "state" not in entity.__dict__ or entity.__dict__["state"] != source_state:
             raise InvalidTriggerDecisionError(
                 f"Trigger {trigger.name!r} modified state directly; return "
                 "transition_to(...) instead."
@@ -119,8 +124,13 @@ class FastLifecycle:
                 f"not match {type(source_state).__name__}."
             )
         state_changed = target_state != source_state
+        resolved_state = deepcopy(target_state)
         entity.__dict__["state"] = target_state
         await validate_invariants(entity, trigger)
+        if "state" not in entity.__dict__ or entity.__dict__["state"] != resolved_state:
+            raise InvalidTriggerDecisionError(
+                f"Invariant for trigger {trigger.name!r} modified state directly."
+            )
 
         stored = self._storage.commit(
             entity_type=type_name,

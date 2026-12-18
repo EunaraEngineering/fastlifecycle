@@ -5,23 +5,30 @@ from __future__ import annotations
 import inspect
 import types
 from collections.abc import Awaitable, Callable, Iterable
+from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum
 from typing import (
     Any,
     ClassVar,
     Generic,
+    NoReturn,
     ParamSpec,
     TypeVar,
     Union,
-    cast,
     get_args,
     get_origin,
     get_type_hints,
     overload,
 )
 
-from .errors import GuardRejectedError, InvariantError, TriggerInputError
+from .errors import (
+    DirectJobExecutionError,
+    GuardRejectedError,
+    InvalidTriggerDecisionError,
+    InvariantError,
+    TriggerInputError,
+)
 from .serialization import decode_json, encode_json
 
 Guard = Callable[..., bool | Awaitable[bool]]
@@ -60,14 +67,14 @@ class Job:
 
 
 class JobDefinition(Generic[JobParams, JobReturn]):
-    """A callable job handler and its persisted identity."""
+    """A job description factory and its persisted identity."""
 
     def __init__(
         self, function: Callable[JobParams, JobReturn], *, name: str, version: str
     ) -> None:
         if not name or not version:
             raise ValueError("Job name and definition version must be non-empty.")
-        self.function = function
+        self._function = function
         self.name = name
         self.definition_version = version
         self._signature = inspect.signature(function)
@@ -77,13 +84,16 @@ class JobDefinition(Generic[JobParams, JobReturn]):
                     "Job handlers cannot have positional-only or *args parameters."
                 )
 
-    def __call__(self, *args: JobParams.args, **kwargs: JobParams.kwargs) -> JobReturn:
-        return self.function(*args, **kwargs)
+    def __call__(self, *args: JobParams.args, **kwargs: JobParams.kwargs) -> NoReturn:
+        raise DirectJobExecutionError(
+            f"Cannot execute job {self.name!r} directly; use its enqueue(...) "
+            "method in a trigger and execute it with a job runner."
+        )
 
     def enqueue(self, *args: JobParams.args, **kwargs: JobParams.kwargs) -> Job:
         """Describe work without executing it; arguments must be JSON-compatible."""
         bound = self._signature.bind(*args, **kwargs)
-        hints = get_type_hints(self.function)
+        hints = get_type_hints(self._function)
         payload: dict[str, Any] = {}
         for name, value in bound.arguments.items():
             parameter = self._signature.parameters[name]
@@ -232,6 +242,23 @@ class Entity:
 
     _entity_id: str | None
 
+    def __setattr__(self, name: str, value: object) -> None:
+        if name == "state" and "state" in self.__dict__:
+            raise InvalidTriggerDecisionError(
+                f"{type(self).__name__} {self.__dict__.get('_entity_id')!r} "
+                "modified state directly; "
+                "dispatch a trigger that returns transition_to(...) instead."
+            )
+        super().__setattr__(name, value)
+
+    def __delattr__(self, name: str) -> None:
+        if name == "state":
+            raise InvalidTriggerDecisionError(
+                f"Cannot delete state from {type(self).__name__}; "
+                "dispatch a trigger that returns transition_to(...) instead."
+            )
+        super().__delattr__(name)
+
     def __init__(self, **values: object) -> None:
         fields = _field_annotations(type(self))
         if "state" not in fields:
@@ -244,7 +271,7 @@ class Entity:
             if name in values:
                 value = values[name]
             elif hasattr(type(self), name):
-                value = getattr(type(self), name)
+                value = deepcopy(getattr(type(self), name))
             else:
                 raise TypeError(
                     f"Missing required field {name!r} for {type(self).__name__}"
@@ -291,7 +318,7 @@ class Trigger:
         from_states: object | Iterable[object] | None = None,
         guards: Iterable[Guard | str] = (),
     ) -> None:
-        self.function = function
+        self._function = function
         self.name = function.__name__
         self.sources = (
             ()
@@ -323,7 +350,22 @@ class Trigger:
     ) -> Trigger | Callable[..., object]:
         if instance is None:
             return self
-        return cast(Callable[..., object], self.function.__get__(instance, owner))
+        raise TriggerInputError(
+            f"Cannot call trigger {self.name!r} directly on "
+            f"{type(instance).__name__} {instance.entity_id!r}; use "
+            f"lifecycle.dispatch({type(instance).__name__}.{self.name}, "
+            "entity_id=..., ...)."
+        )
+
+    def __set__(self, instance: Entity, value: object) -> None:
+        raise TriggerInputError(
+            f"Cannot replace trigger {self.name!r} on {type(instance).__name__}."
+        )
+
+    def __delete__(self, instance: Entity) -> None:
+        raise TriggerInputError(
+            f"Cannot delete trigger {self.name!r} on {type(instance).__name__}."
+        )
 
     def validate_arguments(self, values: dict[str, object]) -> None:
         try:

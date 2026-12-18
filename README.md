@@ -150,6 +150,14 @@ the entity and history when the trigger is dispatched. Arguments must be
 JSON-compatible; signature and supported annotations are validated. Handlers
 may be synchronous or async, but cannot use positional-only parameters or
 `*args`. Register individual functions, not classes or bound instance methods.
+Calling a decorated job directly now raises `DirectJobExecutionError` instead
+of executing its handler; register it with a runner to execute pending work.
+`enqueue()` is also available outside triggers and has no persistence or
+execution effect on its own. This changes the earlier experimental behavior
+that allowed direct calls. The legacy handler mapping accepts ordinary functions,
+which remain callable wherever the application holds a reference to them.
+This is an API safeguard, not a security boundary against access to Python
+internals or direct database writes.
 `enqueue` checks the JSON round trip against the handler's supported type
 annotations before the trigger commits. For example, a tuple serializes as a
 list and an enum as its value, so handlers expecting those original Python
@@ -202,8 +210,17 @@ Triggers are the public, registrable lifecycle contracts. A trigger may be
 accepted from declared `from_states`, but its handler decides the outcome with
 `transition_to(target, outcome=...)` or `stay(outcome=...)`. A `stay` decision
 is persisted and versioned like any other accepted trigger. Directly assigning
-to `state` inside a handler is rejected: the declared decision is the only way
-to change state.
+to or deleting `state` on an initialized entity is rejected. Call triggers via
+`lifecycle.dispatch(Order.trigger_name, entity_id=...)`; direct calls on an
+entity instance are rejected before the handler executes. The dispatcher also
+checks that guards, handlers, and invariants do not modify state directly,
+including in-place changes, before committing the resolved decision.
+
+These checks protect the supported Python API against accidental bypasses; they
+are not a security boundary against code that deliberately uses private Python
+internals or writes directly to the database. Direct invocation of a trigger on
+an entity and direct state assignment on an initialized entity, previously
+possible in memory, now raise exceptions; use `dispatch` and `transition_to`.
 
 Pass guards by method name or callable. Mark a zero-argument instance method
 with `@invariant`; every invariant runs after the resolved target state is
