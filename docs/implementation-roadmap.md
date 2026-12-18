@@ -6,6 +6,11 @@ This document translates the intended direction in the README into macro
 implementation stages. It is a planning artifact, not a statement of current
 capabilities or a stable public API contract.
 
+The [product vision and reference lifecycle](product-vision.md) describe the
+intended background-service experience and the failure cases that guide it.
+The proposed [job and attempt records design](job-records-design.md) details
+the next inspection and recovery increment.
+
 ## Current implementation status
 
 Stage 1's SQLite/local MVP is implemented in this repository. The supported
@@ -235,6 +240,15 @@ The test layout and CI tiers should keep unit tests quick while making real
 backend integration tests required for changes affecting a supported backend.
 The contributor documentation must state the container or provider credentials
 needed to run each integration profile locally and in CI.
+
+## Release scope clarification
+
+The SQLite kernel milestone and its publication checks below describe the
+existing 0.1.0 MVP scope. They do not by themselves satisfy the intended
+background-service product release: that release also requires the graphical
+dashboard and acceptance criteria in Stage 3. Its version and distribution
+model are not yet decided. An earlier kernel-only release must be described
+as such and must not imply that the background-service release is complete.
 
 ## MVP and initial PyPI publication
 
@@ -474,8 +488,14 @@ recoverable work.
 
 - Provide entity timelines combining state, transition history, jobs, inputs,
   outputs, attempts, and failures.
-- Add inspection APIs and execution-graph views tied to the entity and its
-  transition history.
+- Add inspection APIs and a graphical dashboard with a type-level lifecycle
+  map and an instance-level view that highlights the current state and observed
+  path, linked to that entity's history and jobs.
+- Show states, transitions, triggers, outcomes, and configured input
+  integrations in the type view. Distinguish integrations, derived jobs,
+  declared paths, observed paths, and incomplete or unknown definitions.
+- Define and validate the metadata needed to display dynamic trigger outcomes
+  and integration links without claiming an incomplete map is exhaustive.
 - Introduce structured logs, metrics, and tracing with an entity identifier and
   transition context.
 - Define operational controls for retrying, recovering, and diagnosing jobs
@@ -483,8 +503,14 @@ recoverable work.
 
 **Exit criteria**
 
-- A documented operator workflow can inspect an entity and correlate a failed
-  job with its originating transition and persisted inputs.
+- The graphical dashboard lets an operator find an entity by type and ID, see
+  its current state in the state machine, inspect its observed transitions, and
+  correlate a failed job with its originating transition and attempts.
+- The entity-type graph identifies states, transitions, triggers, outcomes,
+  and configured integrations, and indicates unknown or incomplete paths.
+- Dashboard behavior is tested for cycles, repeated state visits, missing
+  definitions, empty history, and unavailable integrations; authorization and
+  sensitive-data behavior are defined and tested for its deployment model.
 - Telemetry validates the same state and execution boundaries described by the
   runtime guarantees.
 - Operational actions have authorization, audit, and recovery semantics where
@@ -492,8 +518,9 @@ recoverable work.
 
 **Not included**
 
-- A mandatory control plane, a full workflow dashboard product, or telemetry
-  providers required for local use.
+- A general-purpose control plane, a full workflow platform, or telemetry
+  providers required for local use. The graphical dashboard above is required
+  for the intended background-service release.
 
 ## Stage 4 — Stabilization and deliberate extension points
 

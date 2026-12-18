@@ -27,11 +27,27 @@ from fastlifecycle.domain.errors import (
 from fastlifecycle.domain.serialization import decode_json as _decode
 from fastlifecycle.domain.serialization import encode_json as _encode
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 def _timestamp() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+@dataclass(frozen=True, slots=True)
+class JobRecord:
+    """Experimental inspection summary for a job and its originating history."""
+
+    id: int
+    entity_type: str
+    entity_id: str
+    entity_version: int
+    history_id: int
+    name: str
+    definition_version: str
+    status: str
+    attempts: int
+    error: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,11 +139,15 @@ class SQLiteStorage:
                         "lease_token TEXT, lease_until REAL, result_json TEXT, "
                         "error TEXT)"
                     )
-                    connection.execute("DELETE FROM fastlifecycle_schema_version")
-                    connection.execute(
-                        "INSERT INTO fastlifecycle_schema_version(version) VALUES (?)",
-                        (SCHEMA_VERSION,),
-                    )
+                    version = 3
+                if version < 4:
+                    self._apply_v4(connection)
+                    version = 4
+                connection.execute("DELETE FROM fastlifecycle_schema_version")
+                connection.execute(
+                    "INSERT INTO fastlifecycle_schema_version(version) VALUES (?)",
+                    (version,),
+                )
                 connection.execute("COMMIT")
             except BaseException:
                 connection.execute("ROLLBACK")
@@ -206,6 +226,114 @@ class SQLiteStorage:
             "AND history.transition_name = fastlifecycle_commands.transition_name "
             "AND history.version = fastlifecycle_commands.version), state_changed = 1"
         )
+
+    @staticmethod
+    def _apply_v4(connection: sqlite3.Connection) -> None:
+        """Enforce an unambiguous history origin for every persisted job."""
+        duplicate = connection.execute(
+            "SELECT entity_type, entity_id, version FROM fastlifecycle_history "
+            "GROUP BY entity_type, entity_id, version HAVING COUNT(*) > 1 LIMIT 1"
+        ).fetchone()
+        if duplicate is not None:
+            raise SchemaNotReadyError(
+                "Cannot migrate SQLite jobs: duplicate history for "
+                f"entity {duplicate['entity_type']!r}/{duplicate['entity_id']!r} "
+                f"at version {duplicate['version']}. "
+                "Resolve the history before migration."
+            )
+        orphan = connection.execute(
+            "SELECT j.id, j.entity_type, j.entity_id, j.entity_version "
+            "FROM fastlifecycle_jobs j LEFT JOIN fastlifecycle_history h "
+            "ON h.entity_type = j.entity_type AND h.entity_id = j.entity_id "
+            "AND h.version = j.entity_version WHERE h.id IS NULL LIMIT 1"
+        ).fetchone()
+        if orphan is not None:
+            raise SchemaNotReadyError(
+                f"Cannot migrate SQLite job {orphan['id']}: missing history for "
+                f"entity {orphan['entity_type']!r}/{orphan['entity_id']!r} "
+                f"at version {orphan['entity_version']}. "
+                "Resolve the origin before migration."
+            )
+        connection.execute(
+            "CREATE UNIQUE INDEX fastlifecycle_history_origin_idx "
+            "ON fastlifecycle_history (entity_type, entity_id, version)"
+        )
+        connection.execute(
+            "CREATE TABLE fastlifecycle_jobs_v4 (id INTEGER PRIMARY KEY, "
+            "entity_type TEXT NOT NULL, entity_id TEXT NOT NULL, "
+            "entity_version INTEGER NOT NULL, name TEXT NOT NULL, "
+            "definition_version TEXT NOT NULL, payload_json TEXT NOT NULL, "
+            "status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, "
+            "lease_token TEXT, lease_until REAL, result_json TEXT, error TEXT, "
+            "FOREIGN KEY (entity_type, entity_id, entity_version) REFERENCES "
+            "fastlifecycle_history (entity_type, entity_id, version))"
+        )
+        connection.execute(
+            "INSERT INTO fastlifecycle_jobs_v4 SELECT * FROM fastlifecycle_jobs"
+        )
+        connection.execute("DROP TABLE fastlifecycle_jobs")
+        connection.execute(
+            "ALTER TABLE fastlifecycle_jobs_v4 RENAME TO fastlifecycle_jobs"
+        )
+        connection.execute(
+            "CREATE INDEX fastlifecycle_jobs_entity_idx ON fastlifecycle_jobs "
+            "(entity_type, entity_id, id)"
+        )
+        connection.execute(
+            "CREATE INDEX fastlifecycle_jobs_entity_version_idx ON fastlifecycle_jobs "
+            "(entity_type, entity_id, entity_version, id)"
+        )
+
+    def jobs_for_entity(
+        self,
+        *,
+        entity_type: str,
+        entity_id: str,
+        entity_version: int | None = None,
+        after_id: int = 0,
+        limit: int = 100,
+    ) -> list[JobRecord]:
+        """Return an experimental, ID-ordered page of job summaries for an entity."""
+        if not entity_type or not entity_id:
+            raise ValueError("entity_type and entity_id must be non-empty")
+        if entity_version is not None and entity_version < 1:
+            raise ValueError("entity_version must be positive")
+        if after_id < 0 or not 1 <= limit <= 1000:
+            raise ValueError(
+                "after_id must be non-negative and limit between 1 and 1000"
+            )
+        self.check_compatible()
+        sql = (
+            "SELECT j.id, j.entity_type, j.entity_id, j.entity_version, "
+            "h.id AS history_id, j.name, j.definition_version, j.status, "
+            "j.attempts, j.error FROM fastlifecycle_jobs j "
+            "JOIN fastlifecycle_history h ON h.entity_type = j.entity_type "
+            "AND h.entity_id = j.entity_id AND h.version = j.entity_version "
+            "WHERE j.entity_type = ? AND j.entity_id = ? AND j.id > ?"
+        )
+        params: list[object] = [entity_type, entity_id, after_id]
+        if entity_version is not None:
+            sql += " AND j.entity_version = ?"
+            params.append(entity_version)
+        sql += " ORDER BY j.id LIMIT ?"
+        params.append(limit)
+        with self._connect() as connection:
+            rows = connection.execute(sql, params).fetchall()
+        return [
+            JobRecord(
+                id=int(row["id"]),
+                entity_type=str(row["entity_type"]),
+                entity_id=str(row["entity_id"]),
+                entity_version=int(row["entity_version"]),
+                history_id=int(row["history_id"]),
+                name=str(row["name"]),
+                definition_version=str(row["definition_version"]),
+                status=str(row["status"]),
+                attempts=int(row["attempts"]),
+                error=str(row["error"]) if row["error"] is not None else None,
+            )
+            for row in rows
+        ]
 
     def check_compatible(self) -> None:
         try:
