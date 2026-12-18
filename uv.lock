@@ -238,7 +238,7 @@ dev = [
 ]
 
 [package.metadata]
-provides-extras = ["sqlite", "local"]
+provides-extras = ["local"]
 
 [package.metadata.requires-dev]
 dev = [
