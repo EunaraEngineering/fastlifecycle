@@ -191,6 +191,24 @@ worker with a compatible handler may process a released job.
 The runner uses an internal job-storage contract; the SQLite adapter owns its
 SQL and commits entity, history and jobs together. The base wheel includes
 SQLite code, but importing the core does not load it.
+
+SQLite also provides experimental job inspection through
+`storage.jobs_for_entity(entity_type=..., entity_id=...)`. Use the fully
+qualified `entity_type` from a history record (normally the entity class's
+module and qualified name). Each summary includes its originating `history_id`,
+entity version, definition name and version, status, attempt count, and last
+error. Supply `entity_version` to filter, `limit` (1–1000, default 100) to bound
+results, and the last returned `id` as `after_id` for the next page. Pages are
+independent reads, not a single snapshot. Payloads and results are omitted;
+errors may contain sensitive application data and must be handled accordingly.
+The count and last error are aggregates, not an attempt history.
+
+The SQLite schema migration verifies that each job has one matching history
+origin and rejects missing or duplicate history with an error instead of
+choosing an origin. Stop old application and worker processes before migrating
+and restart them with the new package. The adapter enables SQLite foreign keys;
+external SQL clients must enable `PRAGMA foreign_keys = ON` on their own
+connections to enforce the same relationship.
 Existing top-level SQLite imports remain available and load the adapter lazily.
 
 The runner claims one pending or expired job with a lease. Failures return it to
