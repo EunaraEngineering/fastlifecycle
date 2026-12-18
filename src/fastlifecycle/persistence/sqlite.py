@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import json
 import sqlite3
 import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -26,30 +24,10 @@ from fastlifecycle.domain.errors import (
     SchemaNotReadyError,
     UnsupportedSchemaError,
 )
+from fastlifecycle.domain.serialization import decode_json as _decode
+from fastlifecycle.domain.serialization import encode_json as _encode
 
 SCHEMA_VERSION = 3
-
-
-def _json_default(value: object) -> object:
-    if isinstance(value, Enum):
-        return value.value
-    raise TypeError(f"{type(value).__name__} is not JSON serializable")
-
-
-def _encode(value: object) -> str:
-    try:
-        return json.dumps(
-            value, default=_json_default, sort_keys=True, separators=(",", ":")
-        )
-    except (TypeError, ValueError) as error:
-        raise TypeError(
-            "FastLifecycle can persist only JSON-compatible entity fields, inputs, "
-            f"and results: {error}"
-        ) from error
-
-
-def _decode(value: str) -> Any:
-    return json.loads(value)
 
 
 def _timestamp() -> str:

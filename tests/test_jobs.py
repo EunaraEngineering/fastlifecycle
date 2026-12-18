@@ -2,6 +2,7 @@
 
 import asyncio
 import sqlite3
+from enum import Enum
 from pathlib import Path
 from typing import Any, cast
 
@@ -26,6 +27,37 @@ class DecoratedOrder(Entity):
         return stay(
             outcome="received", jobs=(notify_order.enqueue(order, urgent=True),)
         )
+
+
+class JobStatus(str, Enum):
+    READY = "ready"
+
+
+@job(name="order.tuple")
+def tuple_job(values: tuple[int, ...]) -> None:
+    pass
+
+
+@job(name="order.enum")
+def enum_job(status: JobStatus) -> None:
+    pass
+
+
+@job(name="order.list")
+def list_job(values: list[int]) -> int:
+    return sum(values)
+
+
+class PayloadOrder(Entity):
+    state: str = "new"
+
+    @trigger
+    def tuple_payload(self) -> object:
+        return stay(outcome="accepted", jobs=(tuple_job.enqueue((1, 2)),))
+
+    @trigger
+    def list_payload(self) -> object:
+        return stay(outcome="accepted", jobs=(list_job.enqueue([1, 2]),))
 
 
 class Order(Entity):
@@ -314,3 +346,56 @@ def test_decorated_missing_handler_is_detected_at_restart(tmp_path: Path) -> Non
     with pytest.raises(JobContractError, match="handler is not registered"):
         LocalJobRunner(storage, jobs=[]).start()
     assert asyncio.run(LocalJobRunner(storage, jobs=[notify_order]).run_one())
+
+
+def test_enqueue_rejects_payload_incompatible_after_json_roundtrip(
+    tmp_path: Path,
+) -> None:
+    storage = SQLiteStorage(tmp_path / "jobs.db")
+    storage.migrate()
+    lifecycle = FastLifecycle(storage)
+    with pytest.raises(TypeError, match=r"values.*after JSON serialization"):
+        asyncio.run(
+            lifecycle.dispatch(
+                PayloadOrder.tuple_payload, entity_id="one", idempotency_key="key"
+            )
+        )
+    assert lifecycle.get(PayloadOrder, "one") is None
+    assert lifecycle.history(PayloadOrder, "one") == []
+    with sqlite3.connect(storage.path) as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM fastlifecycle_jobs"
+        ).fetchone() == (0,)
+        assert connection.execute(
+            "SELECT COUNT(*) FROM fastlifecycle_commands"
+        ).fetchone() == (0,)
+    with pytest.raises(TypeError, match=r"status.*after JSON serialization"):
+        enum_job.enqueue(JobStatus.READY)
+    assert not asyncio.run(LocalJobRunner(storage, jobs=[tuple_job]).run_one())
+    result = asyncio.run(
+        lifecycle.dispatch(
+            PayloadOrder.list_payload, entity_id="one", idempotency_key="key"
+        )
+    )
+    assert not result.duplicate
+
+
+def test_json_compatible_payload_executes_after_restart(tmp_path: Path) -> None:
+    path = tmp_path / "jobs.db"
+    storage = SQLiteStorage(path)
+    storage.migrate()
+    lifecycle = FastLifecycle(storage)
+    for _ in range(2):
+        asyncio.run(
+            lifecycle.dispatch(
+                PayloadOrder.list_payload, entity_id="one", idempotency_key="key"
+            )
+        )
+    runner = LocalJobRunner(SQLiteStorage(path), jobs=[list_job])
+    runner.start()
+    assert asyncio.run(runner.run_one())
+    assert not asyncio.run(runner.run_one())
+    with sqlite3.connect(path) as connection:
+        assert connection.execute(
+            "SELECT status, result_json FROM fastlifecycle_jobs"
+        ).fetchall() == [("completed", "3")]
