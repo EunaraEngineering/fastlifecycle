@@ -135,6 +135,7 @@ class FastLifecycle:
             inputs=dict(inputs),
             result=decision.result,
             idempotency_key=idempotency_key,
+            jobs=decision.jobs,
         )
         return _dispatch_result(stored)
 

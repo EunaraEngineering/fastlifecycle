@@ -1,0 +1,316 @@
+"""Integration tests for the experimental local job runner."""
+
+import asyncio
+import sqlite3
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+
+from fastlifecycle import Entity, FastLifecycle, SQLiteStorage, job, stay, trigger
+from fastlifecycle.application.models import ClaimedJob, PendingJob
+from fastlifecycle.domain.entity import Job
+from fastlifecycle.execution.jobs import JobContractError, LocalJobRunner
+
+
+@job(name="order.notify", version="1")
+async def notify_order(order: str, *, urgent: bool = False) -> str:
+    return f"{order}:{urgent}"
+
+
+class DecoratedOrder(Entity):
+    state: str = "new"
+
+    @trigger
+    def receive(self, order: str) -> object:
+        return stay(
+            outcome="received", jobs=(notify_order.enqueue(order, urgent=True),)
+        )
+
+
+class Order(Entity):
+    state: str = "new"
+
+    @trigger
+    def receive(self) -> object:
+        return stay(outcome="received", jobs=(Job("notify", "1", {"order": "one"}),))
+
+
+def test_jobs_survive_restart_and_duplicates(tmp_path: Path) -> None:
+    path = tmp_path / "jobs.db"
+    storage = SQLiteStorage(path)
+    storage.migrate()
+    lifecycle = FastLifecycle(storage)
+    for _ in range(2):
+        asyncio.run(
+            lifecycle.dispatch(Order.receive, entity_id="one", idempotency_key="a")
+        )
+    seen: list[str] = []
+
+    def notify(order: str) -> str:
+        seen.append(order)
+        return "sent"
+
+    runner = LocalJobRunner(SQLiteStorage(path), {("notify", "1"): notify})
+    assert asyncio.run(runner.run_one())
+    assert not asyncio.run(runner.run_one())
+    assert seen == ["one"]
+    with sqlite3.connect(path) as connection:
+        assert connection.execute(
+            "SELECT status, attempts, result_json FROM fastlifecycle_jobs"
+        ).fetchall() == [("completed", 1, '"sent"')]
+
+
+def test_failure_and_expired_lease_are_retried(tmp_path: Path) -> None:
+    path = tmp_path / "jobs.db"
+    storage = SQLiteStorage(path)
+    storage.migrate()
+    asyncio.run(FastLifecycle(storage).dispatch(Order.receive, entity_id="one"))
+
+    def fail(order: str) -> str:
+        raise RuntimeError("unavailable")
+
+    runner = LocalJobRunner(storage, {("notify", "1"): fail})
+    assert asyncio.run(runner.run_one())
+    with sqlite3.connect(path) as connection:
+        assert connection.execute(
+            "SELECT status, attempts, error FROM fastlifecycle_jobs"
+        ).fetchone()[0:2] == ("pending", 1)
+        connection.execute(
+            "UPDATE fastlifecycle_jobs SET status='running', lease_until=0"
+        )
+
+    async def notify(order: str) -> str:
+        return order
+
+    assert asyncio.run(LocalJobRunner(storage, {("notify", "1"): notify}).run_one())
+    with sqlite3.connect(path) as connection:
+        assert connection.execute(
+            "SELECT status, attempts FROM fastlifecycle_jobs"
+        ).fetchone() == ("completed", 2)
+    with pytest.raises(ValueError):
+        LocalJobRunner(storage, {}, lease_seconds=0)
+    with pytest.raises(ValueError):
+        Job("", "1", {})
+
+
+def test_competing_runners_claim_only_once(tmp_path: Path) -> None:
+    storage = SQLiteStorage(tmp_path / "jobs.db")
+    storage.migrate()
+    asyncio.run(FastLifecycle(storage).dispatch(Order.receive, entity_id="one"))
+
+    async def exercise() -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def notify(order: str) -> str:
+            started.set()
+            await release.wait()
+            return order
+
+        runner = LocalJobRunner(storage, {("notify", "1"): notify})
+        first = asyncio.create_task(runner.run_one())
+        await started.wait()
+        assert not await runner.run_one()
+        release.set()
+        assert await first
+
+    asyncio.run(exercise())
+
+
+def test_invalid_job_payload_does_not_commit(tmp_path: Path) -> None:
+    class Invalid(Entity):
+        state: str = "new"
+
+        @trigger
+        def receive(self) -> object:
+            return stay(outcome="ok", jobs=(Job("bad", "1", {"x": object()}),))
+
+    storage = SQLiteStorage(tmp_path / "jobs.db")
+    storage.migrate()
+    lifecycle = FastLifecycle(storage)
+    with pytest.raises(TypeError, match="JSON-compatible"):
+        asyncio.run(lifecycle.dispatch(Invalid.receive, entity_id="one"))
+    assert lifecycle.get(Invalid, "one") is None
+    assert lifecycle.history(Invalid, "one") == []
+
+
+def test_runner_uses_storage_contract_without_sqlite() -> None:
+    class MemoryJobs:
+        def __init__(self) -> None:
+            self.result: object = None
+
+        def pending_jobs(self) -> list[PendingJob]:
+            return []
+
+        def claim_job(self, *, lease_seconds: float) -> ClaimedJob | None:
+            assert lease_seconds == 60
+            return ClaimedJob(1, "notify", "1", {"order": "one"}, "token")
+
+        def complete_job(self, job: ClaimedJob, result: object) -> None:
+            assert job.token == "token"
+            self.result = result
+
+        def fail_job(self, job: ClaimedJob, error: str) -> None:
+            raise AssertionError(error)
+
+        def release_job(self, job: ClaimedJob) -> None:
+            raise AssertionError("unexpected release")
+
+    storage = MemoryJobs()
+    runner = LocalJobRunner(storage, {("notify", "1"): lambda order: order})
+    assert asyncio.run(runner.run_one())
+    assert storage.result == "one"
+
+
+def test_expired_attempt_cannot_settle_reclaimed_job(tmp_path: Path) -> None:
+    path = tmp_path / "jobs.db"
+    storage = SQLiteStorage(path)
+    storage.migrate()
+    asyncio.run(FastLifecycle(storage).dispatch(Order.receive, entity_id="one"))
+    old = storage.claim_job(lease_seconds=60)
+    assert old is not None
+    with sqlite3.connect(path) as connection:
+        connection.execute("UPDATE fastlifecycle_jobs SET lease_until=0")
+    current = storage.claim_job(lease_seconds=60)
+    assert current is not None
+    storage.complete_job(old, "stale")
+    storage.fail_job(old, "stale")
+    storage.complete_job(current, "current")
+    with sqlite3.connect(path) as connection:
+        assert connection.execute(
+            "SELECT status, result_json, attempts FROM fastlifecycle_jobs"
+        ).fetchone() == ("completed", '"current"', 2)
+
+
+def test_start_rejects_missing_and_incompatible_contracts(tmp_path: Path) -> None:
+    path = tmp_path / "jobs.db"
+    storage = SQLiteStorage(path)
+    storage.migrate()
+    asyncio.run(FastLifecycle(storage).dispatch(Order.receive, entity_id="one"))
+    with pytest.raises(JobContractError, match="handler is not registered"):
+        LocalJobRunner(storage, {}).start()
+    with pytest.raises(JobContractError, match="signature"):
+        LocalJobRunner(storage, {("notify", "1"): lambda other: other}).start()
+    with pytest.raises(JobContractError, match="invalid type"):
+        LocalJobRunner(storage, {("notify", "1"): takes_int}).start()
+    with sqlite3.connect(path) as connection:
+        assert connection.execute(
+            "SELECT status, attempts FROM fastlifecycle_jobs"
+        ).fetchone() == ("pending", 0)
+
+
+def takes_int(order: int) -> int:
+    return order
+
+
+def test_job_added_after_start_is_validated_and_released(tmp_path: Path) -> None:
+    path = tmp_path / "jobs.db"
+    storage = SQLiteStorage(path)
+    storage.migrate()
+    runner = LocalJobRunner(storage, {})
+    runner.start()
+    asyncio.run(FastLifecycle(storage).dispatch(Order.receive, entity_id="one"))
+    with pytest.raises(JobContractError, match="handler is not registered"):
+        asyncio.run(runner.run_one())
+    with sqlite3.connect(path) as connection:
+        assert connection.execute(
+            "SELECT status, attempts, lease_token FROM fastlifecycle_jobs"
+        ).fetchone() == ("pending", 0, None)
+    compatible = LocalJobRunner(storage, {("notify", "1"): lambda order: order})
+    assert asyncio.run(compatible.run_one())
+
+
+def test_decorated_job_dispatch_duplicate_and_restart(tmp_path: Path) -> None:
+    path = tmp_path / "decorated.db"
+    storage = SQLiteStorage(path)
+    storage.migrate()
+    lifecycle = FastLifecycle(storage)
+    for _ in range(2):
+        asyncio.run(
+            lifecycle.dispatch(
+                DecoratedOrder.receive,
+                entity_id="one",
+                order="one",
+                idempotency_key="key",
+            )
+        )
+    runner = LocalJobRunner(SQLiteStorage(path), jobs=[notify_order])
+    runner.start()
+    assert asyncio.run(runner.run_one())
+    assert not asyncio.run(runner.run_one())
+    with sqlite3.connect(path) as connection:
+        assert connection.execute(
+            "SELECT name, definition_version, status, result_json "
+            "FROM fastlifecycle_jobs"
+        ).fetchall() == [("order.notify", "1", "completed", '"one:True"')]
+
+
+def test_decorated_job_rejects_invalid_inputs_and_registrations() -> None:
+    with pytest.raises(TypeError, match="order"):
+        cast(Any, notify_order).enqueue(123)
+    with pytest.raises(ValueError, match="Duplicate job"):
+        LocalJobRunner(SQLiteStorage("unused.db"), jobs=[notify_order, notify_order])
+    with pytest.raises(ValueError, match="Duplicate job"):
+        LocalJobRunner(
+            SQLiteStorage("unused.db"),
+            {("order.notify", "1"): lambda: None},
+            jobs=[notify_order],
+        )
+    with pytest.raises(ValueError, match="non-empty"):
+        job(name="")(lambda: None)
+    with pytest.raises(TypeError, match="positional-only"):
+        job(lambda value, /: value)
+
+
+def test_decorated_contract_check_after_start(tmp_path: Path) -> None:
+    storage = SQLiteStorage(tmp_path / "jobs.db")
+    storage.migrate()
+
+    @job(name="order.notify", version="1")
+    def incompatible(order: int, *, urgent: bool = False) -> None:
+        raise AssertionError("must not execute")
+
+    runner = LocalJobRunner(storage, jobs=[incompatible])
+    runner.start()
+    asyncio.run(
+        FastLifecycle(storage).dispatch(
+            DecoratedOrder.receive, entity_id="one", order="one"
+        )
+    )
+    with pytest.raises(JobContractError, match="invalid type"):
+        asyncio.run(runner.run_one())
+    assert asyncio.run(LocalJobRunner(storage, jobs=[notify_order]).run_one())
+
+
+def test_decorated_versions_and_default_identity(tmp_path: Path) -> None:
+    @job
+    def add(value: int, *, increment: int = 1) -> int:
+        return value + increment
+
+    @job(name="order.notify", version="2")
+    def notify_v2(order: str) -> str:
+        return order
+
+    assert add(2) == 3
+    described = add.enqueue(2, increment=3)
+    assert described.name.endswith(".add")
+    assert described.definition_version == "1"
+    assert described.payload == {"value": 2, "increment": 3}
+    runner = LocalJobRunner(
+        SQLiteStorage(tmp_path / "jobs.db"), jobs=[notify_order, notify_v2]
+    )
+    assert len(runner.handlers) == 2
+
+
+def test_decorated_missing_handler_is_detected_at_restart(tmp_path: Path) -> None:
+    storage = SQLiteStorage(tmp_path / "jobs.db")
+    storage.migrate()
+    asyncio.run(
+        FastLifecycle(storage).dispatch(
+            DecoratedOrder.receive, entity_id="one", order="one"
+        )
+    )
+    with pytest.raises(JobContractError, match="handler is not registered"):
+        LocalJobRunner(storage, jobs=[]).start()
+    assert asyncio.run(LocalJobRunner(storage, jobs=[notify_order]).run_one())

@@ -54,6 +54,23 @@ class StoredEntity:
 
 
 @dataclass(frozen=True, slots=True)
+class PendingJob:
+    """Persisted job contract and payload awaiting completion."""
+
+    id: int
+    name: str
+    definition_version: str
+    payload: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class ClaimedJob(PendingJob):
+    """A leased job and the token required to settle its current attempt."""
+
+    token: str
+
+
+@dataclass(frozen=True, slots=True)
 class StoredCommand:
     """Persistence-neutral accepted trigger result."""
 

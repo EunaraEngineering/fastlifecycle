@@ -409,7 +409,7 @@ def test_migration_validation_and_forward_compatibility(tmp_path: Path) -> None:
     storage = SQLiteStorage(path)
     storage.migrate()
     with sqlite3.connect(path) as connection:
-        connection.execute("UPDATE fastlifecycle_schema_version SET version = 3")
+        connection.execute("UPDATE fastlifecycle_schema_version SET version = 4")
     with pytest.raises(Exception, match="newer"):
         storage.check_compatible()
     with pytest.raises(Exception, match="newer"):

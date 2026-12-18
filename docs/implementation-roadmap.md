@@ -16,9 +16,10 @@ environment loader. Its guarantees and limits are documented in the README and
 covered by the real SQLite test suite.
 
 Stages 2 through 4 remain planned work. In particular, this implementation
-does not include PostgreSQL, a worker fleet, pending jobs, retries, leases,
-outbox publication, crash recovery of jobs, or durable external-effect
-delivery.
+does not include PostgreSQL, a production worker fleet, outbox publication, or
+durable external-effect delivery. An experimental SQLite job prototype records
+pending jobs and supports leased local execution and retry; it is not a
+production delivery guarantee.
 
 ## Trigger-driven lifecycle decision
 
@@ -55,8 +56,8 @@ separate concepts. Each stage must preserve that distinction.
   claims.
 - Start with RDBMS storage, first SQLite and then other relational backends,
   while preserving a path for non-relational storage when its semantics fit.
-- Let users select storage and execution capabilities with PyPI extras, while
-  keeping their third-party dependencies out of the minimal installation.
+- Include SQLite and local execution in the base package; use PyPI extras for
+  future capabilities that require additional dependencies.
 - Do not publish a generic storage/runtime adapter or select a third-party
   runtime without a prototype that validates the entity-centric model.
 - Validate persistence and execution guarantees with integration tests against
@@ -109,14 +110,13 @@ the persistence model and transaction boundary; an execution backend owns how
 accepted transition work is run and recovered. Selecting one must not silently
 select a particular implementation of the other.
 
-The base package should contain the entity model, lifecycle semantics, shared
-backend contracts, and only dependencies required by every installation.
-Concrete backends and their drivers should be installed through documented
-PyPI extras. The intended shape is:
+The base package includes the entity model, lifecycle semantics, shared backend
+contracts, SQLite storage, and local execution without third-party dependencies.
+Future backends and their drivers may be installed through documented PyPI
+extras. The intended shape is:
 
 ```text
-fastlifecycle                 # Core model and backend contracts
-fastlifecycle[sqlite]         # First supported relational storage path
+fastlifecycle                 # Core, SQLite storage, and local execution
 fastlifecycle[postgres]       # Future PostgreSQL driver and integration
 fastlifecycle[local]          # First supported execution backend
 fastlifecycle[dbos]           # Possible future execution backend, if proven
@@ -127,7 +127,8 @@ fastlifecycle[dynamodb]       # Possible future storage backend, if proven
 The extra names above are an intended packaging convention, not a commitment
 that every named backend will be implemented. A composed installation may
 select one storage and one execution extra, for example
-`fastlifecycle[postgres,local]`. The configuration API must select explicit
+`fastlifecycle[postgres,local]`. The local extra currently has no additional
+dependencies. The configuration API must select explicit
 backend instances and fail clearly when the selected capability is not
 installed, unavailable, or incompatible with the requested guarantees.
 
@@ -246,7 +247,7 @@ publish.
 
 **MVP scope**
 
-- Installable `fastlifecycle[sqlite,local]` package on every documented Python
+- Installable base `fastlifecycle` package on every documented Python
   version, with a tested clean-environment installation and a working
   quickstart.
 - Typed entities with declared states, transitions, guards, invariants, and
@@ -283,7 +284,7 @@ Publish `0.1.0` to PyPI only when all of the following are true:
 
 1. Every MVP behavior is public, documented, and covered by tests; illustrative
    README concepts outside the MVP remain clearly labelled as planned.
-2. The SQLite/local extras install from the built wheel in a clean environment;
+2. The base package installs from the built wheel in a clean environment;
    the package has no unnecessary backend or development dependencies.
 3. The full quality suite, real SQLite integration profile, package build, and
    installed-wheel smoke test pass in CI on every supported Python version.
@@ -375,8 +376,8 @@ inspectable persistence model.
   it must not alter domain or application semantics.
 - Ship a framework-owned SQLite migration ledger and an explicit migration
   command; startup checks compatibility but does not apply DDL automatically.
-- Ship SQLite as the first installable relational storage extra, including any
-  non-stdlib dependencies it requires, without making them base dependencies.
+- Ship SQLite in the base package as the first relational storage backend,
+  without adding third-party dependencies.
 - Add optimistic locking and focused errors that identify the entity, expected
   and actual state/version, and attempted transition.
 - Implement command idempotency keys and persist the canonical result returned
@@ -398,8 +399,8 @@ inspectable persistence model.
   migration behavior using temporary database files.
 - SQLite migrations preserve representative existing FastLifecycle data and do
   not modify unrelated application tables in the same database.
-- Installing the core package without optional backends, and installing the
-  SQLite/local profile, are both tested as supported packaging paths.
+- Installing the base package and using its SQLite/local profile are tested as
+  supported packaging paths.
 - Missing, invalid, or conflicting SQLite/local configuration fails before work
   is accepted and never exposes a secret in an error or log.
 - Tests cover successful, rejected, and failed transitions, plus concurrent

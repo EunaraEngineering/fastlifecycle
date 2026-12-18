@@ -9,7 +9,6 @@ from collections.abc import Mapping
 from .application.service import FastLifecycle
 from .domain.errors import ConfigurationError
 from .execution import LocalExecution
-from .persistence.sqlite import SQLiteSettings, SQLiteStorage
 
 
 def redact(value: str) -> str:
@@ -44,6 +43,8 @@ def lifecycle_from_environment(
         raise ConfigurationError(
             "FASTLIFECYCLE_SQLITE_PATH is required when FASTLIFECYCLE_STORAGE='sqlite'."
         )
+    from .persistence.sqlite import SQLiteSettings, SQLiteStorage
+
     try:
         settings = SQLiteSettings(path=path)
     except ValueError as error:

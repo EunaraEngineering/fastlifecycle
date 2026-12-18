@@ -22,7 +22,6 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-sqlite = []
 local = []
 
 [project.scripts]
