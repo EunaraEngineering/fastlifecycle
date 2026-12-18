@@ -10,6 +10,8 @@ from enum import Enum
 from typing import (
     Any,
     ClassVar,
+    Generic,
+    ParamSpec,
     TypeVar,
     Union,
     cast,
@@ -24,6 +26,8 @@ from .errors import GuardRejectedError, InvariantError, TriggerInputError
 Guard = Callable[..., bool | Awaitable[bool]]
 Invariant = Callable[..., bool | Awaitable[bool]]
 EntityType = TypeVar("EntityType", bound="Entity")
+JobParams = ParamSpec("JobParams")
+JobReturn = TypeVar("JobReturn")
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +37,7 @@ class TriggerDecision:
     outcome: str
     result: Any = None
     target_state: object | None = None
+    jobs: tuple[Job, ...] = ()
 
     @property
     def state_changed(self) -> bool:
@@ -40,16 +45,113 @@ class TriggerDecision:
         return self.target_state is not None
 
 
+@dataclass(frozen=True, slots=True)
+class Job:
+    """An experimental, versioned description of work to perform later."""
+
+    name: str
+    definition_version: str
+    payload: dict[str, Any]
+
+    def __post_init__(self) -> None:
+        if not self.name or not self.definition_version:
+            raise ValueError("Job name and definition version must be non-empty.")
+
+
+class JobDefinition(Generic[JobParams, JobReturn]):
+    """A callable job handler and its persisted identity."""
+
+    def __init__(
+        self, function: Callable[JobParams, JobReturn], *, name: str, version: str
+    ) -> None:
+        if not name or not version:
+            raise ValueError("Job name and definition version must be non-empty.")
+        self.function = function
+        self.name = name
+        self.definition_version = version
+        self._signature = inspect.signature(function)
+        for parameter in self._signature.parameters.values():
+            if parameter.kind in (parameter.POSITIONAL_ONLY, parameter.VAR_POSITIONAL):
+                raise TypeError(
+                    "Job handlers cannot have positional-only or *args parameters."
+                )
+
+    def __call__(self, *args: JobParams.args, **kwargs: JobParams.kwargs) -> JobReturn:
+        return self.function(*args, **kwargs)
+
+    def enqueue(self, *args: JobParams.args, **kwargs: JobParams.kwargs) -> Job:
+        """Describe work without executing it; arguments must be JSON-compatible."""
+        bound = self._signature.bind(*args, **kwargs)
+        hints = get_type_hints(self.function)
+        payload: dict[str, Any] = {}
+        for name, value in bound.arguments.items():
+            parameter = self._signature.parameters[name]
+            if parameter.kind is parameter.VAR_KEYWORD:
+                payload.update(value)
+            else:
+                if not _matches_type(value, hints.get(name, parameter.annotation)):
+                    raise TypeError(f"Invalid value for job argument {name!r}.")
+                payload[name] = value
+        return Job(self.name, self.definition_version, payload)
+
+
+@overload
+def job(
+    function: Callable[JobParams, JobReturn], /
+) -> JobDefinition[JobParams, JobReturn]: ...
+
+
+@overload
+def job(
+    *, name: str | None = None, version: str = "1"
+) -> Callable[
+    [Callable[JobParams, JobReturn]], JobDefinition[JobParams, JobReturn]
+]: ...
+
+
+def job(
+    function: Callable[JobParams, JobReturn] | None = None,
+    /,
+    *,
+    name: str | None = None,
+    version: str = "1",
+) -> (
+    JobDefinition[JobParams, JobReturn]
+    | Callable[[Callable[JobParams, JobReturn]], JobDefinition[JobParams, JobReturn]]
+):
+    """Declare a job with an optional stable name and payload contract version."""
+
+    def decorate(
+        callback: Callable[JobParams, JobReturn],
+    ) -> JobDefinition[JobParams, JobReturn]:
+        identity = (
+            name
+            if name is not None
+            else f"{callback.__module__}.{callback.__qualname__}"
+        )
+        return JobDefinition(callback, name=identity, version=version)
+
+    return decorate if function is None else decorate(function)
+
+
 def transition_to(
-    target_state: object, *, outcome: str, result: Any = None
+    target_state: object,
+    *,
+    outcome: str,
+    result: Any = None,
+    jobs: tuple[Job, ...] = (),
 ) -> TriggerDecision:
     """Return a decision that moves the entity to ``target_state``."""
-    return TriggerDecision(outcome=outcome, result=result, target_state=target_state)
+    return TriggerDecision(
+        outcome=outcome, result=result, target_state=target_state, jobs=jobs
+    )
 
 
-def stay(*, outcome: str, result: Any = None) -> TriggerDecision:
+def stay(
+    *, outcome: str, result: Any = None, jobs: tuple[Job, ...] = ()
+) -> TriggerDecision:
     """Return an accepted trigger decision that leaves the state unchanged."""
-    return TriggerDecision(outcome=outcome, result=result)
+    return TriggerDecision(outcome=outcome, result=result, jobs=jobs)
 
 
 def _type_name(annotation: object) -> str:

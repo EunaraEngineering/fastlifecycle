@@ -1,4 +1,6 @@
-"""Public API for the SQLite/local FastLifecycle MVP."""
+"""Public API for FastLifecycle."""
+
+from typing import TYPE_CHECKING, Any
 
 from .application import DispatchResult, FastLifecycle, HistoryRecord
 from .configuration import lifecycle_from_environment, redact
@@ -19,12 +21,25 @@ from .domain import (
     TriggerInputError,
     UnsupportedSchemaError,
     invariant,
+    job,
     stay,
     transition_to,
     trigger,
 )
 from .execution import LocalExecution
-from .persistence import SCHEMA_VERSION, SQLiteSettings, SQLiteStorage
+
+if TYPE_CHECKING:
+    from .persistence.sqlite import SCHEMA_VERSION, SQLiteSettings, SQLiteStorage
+
+
+def __getattr__(name: str) -> Any:
+    """Load the SQLite compatibility exports only when explicitly requested."""
+    if name in {"SCHEMA_VERSION", "SQLiteSettings", "SQLiteStorage"}:
+        from .persistence import sqlite
+
+        return getattr(sqlite, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = (
     "SCHEMA_VERSION",
@@ -51,6 +66,7 @@ __all__ = (
     "UnsupportedSchemaError",
     "__version__",
     "invariant",
+    "job",
     "lifecycle_from_environment",
     "redact",
     "stay",

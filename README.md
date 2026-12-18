@@ -24,8 +24,9 @@ documentation, and progressive adoption in existing Python applications.
 FastLifecycle 0.1.0 provides the SQLite/local MVP: typed entities,
 public triggers with resolved outcomes, guards and invariants, explicit SQLite schema
 migrations, optimistic versions, append-only transition history, and command
-idempotency. PostgreSQL, background workers, jobs, retries, outbox delivery,
-and recovery of external effects are not part of this release.
+idempotency. An experimental SQLite job prototype is available through internal
+modules; PostgreSQL, production workers, outbox delivery, and guaranteed
+recovery of external effects are not part of this release.
 
 ## Why FastLifecycle?
 
@@ -46,13 +47,14 @@ pending ──confirm_payment──▶ paid ──begin_fulfillment──▶ ful
 ```
 
 The entity lifecycle can contain cycles. Trigger-derived job DAGs are a
-separate future concern; the MVP does not create or deliver jobs.
+separate concern; the experimental runner does not model job dependencies.
 
 ## Quickstart
 
-The supported local path uses an explicitly configured SQLite adapter. Schema
-migration is a deployment step: constructing a storage adapter or lifecycle
-does not create tables.
+The base package includes the SQLite adapter and local executor with no extra
+dependencies. Install it with `pip install fastlifecycle` and explicitly select
+SQLite as shown below. Schema migration is a deployment step: constructing a
+storage adapter or lifecycle does not create tables.
 
 ```python
 from enum import Enum
@@ -61,11 +63,11 @@ from fastlifecycle import (
     Entity,
     FastLifecycle,
     LocalExecution,
-    SQLiteStorage,
     stay,
     transition_to,
     trigger,
 )
+from fastlifecycle.persistence.sqlite import SQLiteStorage
 
 
 class OrderState(str, Enum):
@@ -115,6 +117,76 @@ The local executor awaits the trigger handler, then persists the successful
 state change in a short SQLite transaction. External effects inside a
 trigger are therefore not part of that transaction and must be designed for
 retries by the application. The MVP provides no durable background execution.
+
+### Experimental derived jobs
+
+Use `@job` to define a handler and refer to it directly from a trigger. Jobs
+and the runner remain experimental:
+
+```python
+from fastlifecycle import Entity, job, stay, trigger
+from fastlifecycle.execution.jobs import LocalJobRunner
+
+
+@job(name="orders.notify_customer", version="1")
+async def notify_customer(order_id: str) -> None:
+    print(f"Notify customer about {order_id}")
+
+
+class Order(Entity):
+    state: str = "pending"
+
+    @trigger
+    def confirm(self, order_id: str):
+        return stay(outcome="confirmed", jobs=(notify_customer.enqueue(order_id),))
+
+
+runner = LocalJobRunner(storage, jobs=[notify_customer])
+runner.start()
+```
+
+`enqueue` describes work without calling the handler. SQLite commits jobs with
+the entity and history when the trigger is dispatched. Arguments must be
+JSON-compatible; signature and supported annotations are validated. Handlers
+may be synchronous or async, but cannot use positional-only parameters or
+`*args`. Register individual functions, not classes or bound instance methods.
+
+The default persistent name is the function's module and qualified name, and
+the default version is `"1"`. Renaming or moving a function changes that name;
+use an explicit stable `name` when persisted jobs must survive refactoring.
+Retain compatible definitions for jobs already stored. Registering the same
+name and version twice is an error. The legacy internal `Job(name, version,
+payload)` and handler mapping remain supported for existing prototypes.
+
+Call `start()`
+before starting the worker loop; `run_one()` also calls it automatically on
+first use. Startup checks all pending and running jobs for registered handlers,
+matching keyword arguments, and supported runtime type annotations. It raises
+`fastlifecycle.execution.jobs.JobContractError` on the first incompatibility.
+Handlers receive JSON payload fields as keyword arguments; retain handlers for
+versions that may still be pending.
+
+The startup check is a snapshot, so each claimed job is checked again before
+its handler runs. If incompatible, the runner releases its lease without
+recording an execution attempt and raises `JobContractError`; no shared blocked
+state is added. A worker loop must handle this error or stop; repeatedly calling
+`run_one()` without intervention can encounter the same job again. The check
+uses the job name, definition version, signature, and supported annotations; it
+does not prove semantic compatibility or provide schema migrations. A different
+worker with a compatible handler may process a released job.
+
+The runner uses an internal job-storage contract; the SQLite adapter owns its
+SQL and commits entity, history and jobs together. The base wheel includes
+SQLite code, but importing the core does not load it.
+Existing top-level SQLite imports remain available and load the adapter lazily.
+
+The runner claims one pending or expired job with a lease. Failures return it to
+pending immediately; attempts, last error and result are queryable in
+`fastlifecycle_jobs`. There is no backoff, retry limit, lease renewal or worker
+service. A crash or lease expiry can cause concurrent or repeated execution,
+including after an external effect succeeds. Handlers must protect their own
+effects against duplicates. This prototype has not established production
+multi-process delivery guarantees. Do not put secrets in payloads or errors.
 
 ### Triggers, decisions, guards, and invariants
 

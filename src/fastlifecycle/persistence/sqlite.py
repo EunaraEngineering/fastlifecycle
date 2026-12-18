@@ -4,13 +4,22 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from fastlifecycle.application.models import HistoryRecord, StoredCommand, StoredEntity
+from fastlifecycle.application.models import (
+    ClaimedJob,
+    HistoryRecord,
+    PendingJob,
+    StoredCommand,
+    StoredEntity,
+)
+from fastlifecycle.domain.entity import Job
 from fastlifecycle.domain.errors import (
     ConcurrentTriggerError,
     IdempotencyConflictError,
@@ -18,7 +27,7 @@ from fastlifecycle.domain.errors import (
     UnsupportedSchemaError,
 )
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def _json_default(value: object) -> object:
@@ -125,6 +134,17 @@ class SQLiteStorage:
                     version = 1
                 if version < 2:
                     self._apply_v2(connection)
+                    version = 2
+                if version < 3:
+                    connection.execute(
+                        "CREATE TABLE fastlifecycle_jobs (id INTEGER PRIMARY KEY, "
+                        "entity_type TEXT NOT NULL, entity_id TEXT NOT NULL, "
+                        "entity_version INTEGER NOT NULL, name TEXT NOT NULL, "
+                        "definition_version TEXT NOT NULL, payload_json TEXT NOT NULL, "
+                        "status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, "
+                        "lease_token TEXT, lease_until REAL, result_json TEXT, "
+                        "error TEXT)"
+                    )
                     connection.execute("DELETE FROM fastlifecycle_schema_version")
                     connection.execute(
                         "INSERT INTO fastlifecycle_schema_version(version) VALUES (?)",
@@ -259,6 +279,91 @@ class SQLiteStorage:
             version=int(row["version"]),
         )
 
+    def pending_jobs(self) -> list[PendingJob]:
+        """Inspect pending and running jobs without claiming them."""
+        self.check_compatible()
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT id, name, definition_version, payload_json "
+                "FROM fastlifecycle_jobs WHERE status IN ('pending', 'running') "
+                "ORDER BY id"
+            ).fetchall()
+        return [
+            PendingJob(
+                id=int(row["id"]),
+                name=str(row["name"]),
+                definition_version=str(row["definition_version"]),
+                payload=_decode(str(row["payload_json"])),
+            )
+            for row in rows
+        ]
+
+    def claim_job(self, *, lease_seconds: float) -> ClaimedJob | None:
+        """Claim one pending or expired job in a SQLite write transaction."""
+        self.check_compatible()
+        token = uuid.uuid4().hex
+        now = time.time()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = connection.execute(
+                    "SELECT * FROM fastlifecycle_jobs WHERE status = 'pending' OR "
+                    "(status = 'running' AND lease_until <= ?) ORDER BY id LIMIT 1",
+                    (now,),
+                ).fetchone()
+                if row is None:
+                    connection.execute("COMMIT")
+                    return None
+                connection.execute(
+                    "UPDATE fastlifecycle_jobs SET status = 'running', "
+                    "attempts = attempts + 1, lease_token = ?, lease_until = ? "
+                    "WHERE id = ?",
+                    (token, now + lease_seconds, row["id"]),
+                )
+                job = ClaimedJob(
+                    id=int(row["id"]),
+                    token=token,
+                    name=str(row["name"]),
+                    definition_version=str(row["definition_version"]),
+                    payload=_decode(str(row["payload_json"])),
+                )
+                connection.execute("COMMIT")
+                return job
+            except BaseException:
+                connection.execute("ROLLBACK")
+                raise
+
+    def complete_job(self, job: ClaimedJob, result: object) -> None:
+        """Store the result if the attempt still owns the lease."""
+        result_json = _encode(result)
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE fastlifecycle_jobs SET status = 'completed', result_json = ?, "
+                "error = NULL, lease_token = NULL, lease_until = NULL "
+                "WHERE id = ? AND lease_token = ?",
+                (result_json, job.id, job.token),
+            )
+
+    def fail_job(self, job: ClaimedJob, error: str) -> None:
+        """Return a failed attempt to pending if it still owns the lease."""
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE fastlifecycle_jobs SET status = 'pending', error = ?, "
+                "lease_token = NULL, lease_until = NULL "
+                "WHERE id = ? AND lease_token = ?",
+                (error, job.id, job.token),
+            )
+
+    def release_job(self, job: ClaimedJob) -> None:
+        """Release a claim without changing its prior execution history."""
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE fastlifecycle_jobs SET status = 'pending', "
+                "attempts = attempts - 1, lease_token = NULL, lease_until = NULL "
+                "WHERE id = ? AND lease_token = ?",
+                (job.id, job.token),
+            )
+
     def find_command(
         self,
         *,
@@ -295,6 +400,7 @@ class SQLiteStorage:
         inputs: dict[str, Any],
         result: Any,
         idempotency_key: str | None,
+        jobs: tuple[Job, ...],
     ) -> StoredCommand:
         """Atomically store state, audit history, and a successful trigger record."""
         inputs_json = _encode(inputs)
@@ -302,6 +408,9 @@ class SQLiteStorage:
         values_json = _encode(entity_values)
         source_json = _encode(source_state)
         target_json = _encode(target_state)
+        encoded_jobs = [
+            (job.name, job.definition_version, _encode(job.payload)) for job in jobs
+        ]
         now = _timestamp()
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -384,6 +493,21 @@ class SQLiteStorage:
                         now,
                     ),
                 )
+                for name, definition_version, payload in encoded_jobs:
+                    connection.execute(
+                        "INSERT INTO fastlifecycle_jobs (entity_type, entity_id, "
+                        "entity_version, name, definition_version, payload_json, "
+                        "status) "
+                        "VALUES (?, ?, ?, ?, ?, ?, 'pending')",
+                        (
+                            entity_type,
+                            entity_id,
+                            version,
+                            name,
+                            definition_version,
+                            payload,
+                        ),
+                    )
                 if idempotency_key is not None:
                     connection.execute(
                         "INSERT INTO fastlifecycle_commands("
