@@ -22,6 +22,7 @@ from typing import (
 )
 
 from .errors import GuardRejectedError, InvariantError, TriggerInputError
+from .serialization import decode_json, encode_json
 
 Guard = Callable[..., bool | Awaitable[bool]]
 Invariant = Callable[..., bool | Awaitable[bool]]
@@ -92,7 +93,18 @@ class JobDefinition(Generic[JobParams, JobReturn]):
                 if not _matches_type(value, hints.get(name, parameter.annotation)):
                     raise TypeError(f"Invalid value for job argument {name!r}.")
                 payload[name] = value
-        return Job(self.name, self.definition_version, payload)
+        persisted_payload: dict[str, Any] = decode_json(encode_json(payload))
+        restored = self._signature.bind(**persisted_payload)
+        for name, value in restored.arguments.items():
+            parameter = self._signature.parameters[name]
+            if parameter.kind is parameter.VAR_KEYWORD:
+                continue
+            if not _matches_type(value, hints.get(name, parameter.annotation)):
+                raise TypeError(
+                    f"Job argument {name!r} is incompatible with its handler "
+                    "after JSON serialization."
+                )
+        return Job(self.name, self.definition_version, persisted_payload)
 
 
 @overload

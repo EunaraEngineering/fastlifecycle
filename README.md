@@ -150,6 +150,11 @@ the entity and history when the trigger is dispatched. Arguments must be
 JSON-compatible; signature and supported annotations are validated. Handlers
 may be synchronous or async, but cannot use positional-only parameters or
 `*args`. Register individual functions, not classes or bound instance methods.
+`enqueue` checks the JSON round trip against the handler's supported type
+annotations before the trigger commits. For example, a tuple serializes as a
+list and an enum as its value, so handlers expecting those original Python
+types must instead accept their JSON representation. This does not validate
+semantic compatibility or annotations outside the supported runtime checks.
 
 The default persistent name is the function's module and qualified name, and
 the default version is `"1"`. Renaming or moving a function changes that name;
