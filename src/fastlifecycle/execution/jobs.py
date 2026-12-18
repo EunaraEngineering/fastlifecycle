@@ -29,20 +29,20 @@ class LocalJobRunner:
         if lease_seconds <= 0:
             raise ValueError("lease_seconds must be greater than zero")
         self.storage = storage
-        self.handlers: dict[tuple[str, str], Callable[..., object]] = dict(
+        self._handlers: dict[tuple[str, str], Callable[..., object]] = dict(
             handlers or {}
         )
         for definition in jobs:
             key = (definition.name, definition.definition_version)
-            if key in self.handlers:
+            if key in self._handlers:
                 raise ValueError(f"Duplicate job registration: {key!r}.")
-            self.handlers[key] = definition.function
+            self._handlers[key] = definition._function
         self.lease_seconds = lease_seconds
         self._started = False
 
     def _validate(self, job: PendingJob) -> Callable[..., object]:
         label = f"job {job.id} ({job.name!r}, version {job.definition_version!r})"
-        handler = self.handlers.get((job.name, job.definition_version))
+        handler = self._handlers.get((job.name, job.definition_version))
         if handler is None:
             raise JobContractError(f"Incompatible {label}: handler is not registered.")
         if not isinstance(job.payload, dict) or not all(

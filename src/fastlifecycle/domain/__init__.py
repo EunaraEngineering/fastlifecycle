@@ -13,6 +13,7 @@ from .entity import (
 from .errors import (
     ConcurrentTriggerError,
     ConfigurationError,
+    DirectJobExecutionError,
     FastLifecycleError,
     GuardRejectedError,
     IdempotencyConflictError,
@@ -28,6 +29,7 @@ from .errors import (
 __all__ = (
     "ConcurrentTriggerError",
     "ConfigurationError",
+    "DirectJobExecutionError",
     "Entity",
     "FastLifecycleError",
     "GuardRejectedError",

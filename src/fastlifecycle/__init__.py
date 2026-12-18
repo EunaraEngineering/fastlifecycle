@@ -7,6 +7,7 @@ from .configuration import lifecycle_from_environment, redact
 from .domain import (
     ConcurrentTriggerError,
     ConfigurationError,
+    DirectJobExecutionError,
     Entity,
     FastLifecycleError,
     GuardRejectedError,
@@ -45,6 +46,7 @@ __all__ = (
     "SCHEMA_VERSION",
     "ConcurrentTriggerError",
     "ConfigurationError",
+    "DirectJobExecutionError",
     "DispatchResult",
     "Entity",
     "FastLifecycle",

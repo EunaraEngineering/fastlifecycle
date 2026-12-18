@@ -331,7 +331,171 @@ def test_trigger_without_state_filter_updates_existing_entity(
         )
     )
     assert (first.version, second.version, second.state_changed) == (1, 2, False)
-    assert callable(RefreshableInvoice().receive_message)
+    with pytest.raises(TriggerInputError, match=r"lifecycle\.dispatch"):
+        RefreshableInvoice().receive_message(note="direct")
+
+
+def test_direct_trigger_calls_cannot_execute_handlers(lifecycle: FastLifecycle) -> None:
+    calls: list[str] = []
+
+    class Direct(Entity):
+        state: State = State.DRAFT
+
+        @trigger
+        def sync_handler(self) -> object:
+            calls.append("sync")
+            return stay(outcome="ok")
+
+        @trigger
+        async def async_handler(self) -> object:
+            calls.append("async")
+            return stay(outcome="ok")
+
+    entity = Direct()
+    with pytest.raises(TriggerInputError, match=r"lifecycle\.dispatch"):
+        entity.sync_handler()
+    with pytest.raises(TriggerInputError, match=r"lifecycle\.dispatch"):
+        entity.async_handler()
+    with pytest.raises(TriggerInputError, match="replace trigger"):
+        entity.sync_handler = lambda: None
+    with pytest.raises(TriggerInputError, match="delete trigger"):
+        delattr(entity, "sync_handler")
+    assert calls == []
+    assert lifecycle.get(Direct, "one") is None
+    run(lifecycle.dispatch(Direct.sync_handler, entity_id="one"))
+    run(lifecycle.dispatch(Direct.async_handler, entity_id="one"))
+    assert calls == ["sync", "async"]
+
+
+def test_state_cannot_be_assigned_or_deleted_on_loaded_entity(
+    lifecycle: FastLifecycle,
+) -> None:
+    run(lifecycle.dispatch(Invoice.cancel, entity_id="one", reason="cancel"))
+    entity, version = lifecycle.get(Invoice, "one") or pytest.fail("missing")
+    with pytest.raises(InvalidTriggerDecisionError, match="modified state directly"):
+        entity.state = State.DRAFT
+    with pytest.raises(InvalidTriggerDecisionError, match="Cannot delete state"):
+        del entity.state
+    assert entity.state == State.CANCELLED
+    assert version == 1
+    assert len(lifecycle.history(Invoice, "one")) == 1
+
+
+def test_state_changes_in_guards_and_invariants_are_rejected(
+    lifecycle: FastLifecycle,
+) -> None:
+    calls: list[str] = []
+
+    class BadGuard(Entity):
+        state: State = State.DRAFT
+
+        def change_state(self) -> bool:
+            self.__dict__["state"] = State.APPROVED
+            return True
+
+        @trigger(guards=("change_state",))
+        def receive(self) -> object:
+            calls.append("handler")
+            return stay(outcome="ok")
+
+    class BadInvariant(Entity):
+        state: State = State.DRAFT
+
+        @trigger
+        def receive(self) -> object:
+            return transition_to(State.APPROVED, outcome="ok")
+
+        @invariant
+        def change_state(self) -> bool:
+            self.__dict__["state"] = State.CANCELLED
+            return True
+
+    with pytest.raises(InvalidTriggerDecisionError, match=r"Guard.*modified state"):
+        run(
+            lifecycle.dispatch(BadGuard.receive, entity_id="one", idempotency_key="key")
+        )
+    with pytest.raises(InvalidTriggerDecisionError, match=r"Invariant.*modified state"):
+        run(
+            lifecycle.dispatch(
+                BadInvariant.receive, entity_id="one", idempotency_key="key"
+            )
+        )
+    assert calls == []
+    assert lifecycle.get(BadGuard, "one") is None
+    assert lifecycle.get(BadInvariant, "one") is None
+    assert lifecycle.history(BadGuard, "one") == []
+    assert lifecycle.history(BadInvariant, "one") == []
+
+
+def test_in_place_state_mutation_does_not_commit(lifecycle: FastLifecycle) -> None:
+    default_state: list[str] = []
+
+    class MutableState(Entity):
+        state: list[str] = default_state
+
+        @trigger
+        def receive(self) -> object:
+            self.state.append("changed")
+            return stay(outcome="ok")
+
+    with pytest.raises(InvalidTriggerDecisionError, match="modified state directly"):
+        run(lifecycle.dispatch(MutableState.receive, entity_id="one"))
+    assert lifecycle.get(MutableState, "one") is None
+    assert lifecycle.history(MutableState, "one") == []
+    assert default_state == []
+
+
+def test_nested_trigger_call_cannot_bypass_dispatch(lifecycle: FastLifecycle) -> None:
+    calls: list[str] = []
+
+    class Nested(Entity):
+        state: State = State.DRAFT
+
+        @trigger
+        def inner(self) -> object:
+            calls.append("inner")
+            return transition_to(State.APPROVED, outcome="approved")
+
+        @trigger
+        def outer(self) -> object:
+            return self.inner()
+
+    with pytest.raises(TriggerInputError, match=r"lifecycle\.dispatch"):
+        run(lifecycle.dispatch(Nested.outer, entity_id="one", idempotency_key="key"))
+    assert calls == []
+    assert lifecycle.get(Nested, "one") is None
+    result = run(
+        lifecycle.dispatch(Nested.inner, entity_id="one", idempotency_key="key")
+    )
+    duplicate = run(
+        lifecycle.dispatch(Nested.inner, entity_id="one", idempotency_key="key")
+    )
+    assert result.version == 1
+    assert duplicate.duplicate
+    assert calls == ["inner"]
+
+
+def test_rejected_state_tampering_preserves_existing_snapshot(
+    lifecycle: FastLifecycle,
+) -> None:
+    class Existing(Entity):
+        state: State = State.DRAFT
+
+        @trigger
+        def approve(self) -> object:
+            return transition_to(State.APPROVED, outcome="approved")
+
+        @trigger
+        def tamper(self) -> object:
+            self.__dict__["state"] = State.CANCELLED
+            return stay(outcome="invalid")
+
+    run(lifecycle.dispatch(Existing.approve, entity_id="one"))
+    with pytest.raises(InvalidTriggerDecisionError, match="modified state directly"):
+        run(lifecycle.dispatch(Existing.tamper, entity_id="one", idempotency_key="key"))
+    entity, version = lifecycle.get(Existing, "one") or pytest.fail("missing")
+    assert (entity.state, version) == (State.APPROVED, 1)
+    assert len(lifecycle.history(Existing, "one")) == 1
 
 
 def test_async_callable_guard_and_unserializable_result_rolls_back(

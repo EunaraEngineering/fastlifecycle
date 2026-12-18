@@ -8,7 +8,15 @@ from typing import Any, cast
 
 import pytest
 
-from fastlifecycle import Entity, FastLifecycle, SQLiteStorage, job, stay, trigger
+from fastlifecycle import (
+    DirectJobExecutionError,
+    Entity,
+    FastLifecycle,
+    SQLiteStorage,
+    job,
+    stay,
+    trigger,
+)
 from fastlifecycle.application.models import ClaimedJob, PendingJob
 from fastlifecycle.domain.entity import Job
 from fastlifecycle.execution.jobs import JobContractError, LocalJobRunner
@@ -324,15 +332,74 @@ def test_decorated_versions_and_default_identity(tmp_path: Path) -> None:
     def notify_v2(order: str) -> str:
         return order
 
-    assert add(2) == 3
+    with pytest.raises(DirectJobExecutionError, match="enqueue"):
+        add(2)
     described = add.enqueue(2, increment=3)
     assert described.name.endswith(".add")
     assert described.definition_version == "1"
     assert described.payload == {"value": 2, "increment": 3}
-    runner = LocalJobRunner(
-        SQLiteStorage(tmp_path / "jobs.db"), jobs=[notify_order, notify_v2]
+    storage = SQLiteStorage(tmp_path / "jobs.db")
+    storage.migrate()
+
+    class VersionedOrder(Entity):
+        state: str = "new"
+
+        @trigger
+        def receive(self) -> object:
+            return stay(
+                outcome="received",
+                jobs=(notify_order.enqueue("one"), notify_v2.enqueue("two")),
+            )
+
+    asyncio.run(
+        FastLifecycle(storage).dispatch(VersionedOrder.receive, entity_id="one")
     )
-    assert len(runner.handlers) == 2
+    runner = LocalJobRunner(storage, jobs=[notify_order, notify_v2])
+    assert asyncio.run(runner.run_one())
+    assert asyncio.run(runner.run_one())
+    with sqlite3.connect(storage.path) as connection:
+        assert connection.execute(
+            "SELECT definition_version, status FROM fastlifecycle_jobs ORDER BY id"
+        ).fetchall() == [("1", "completed"), ("2", "completed")]
+
+
+def test_jobs_cannot_be_called_directly_but_can_be_enqueued_outside_trigger(
+    tmp_path: Path,
+) -> None:
+    calls: list[str] = []
+
+    @job(name="test.sync")
+    def sync_job(value: str) -> str:
+        calls.append(f"sync:{value}")
+        return value
+
+    @job(name="test.async")
+    async def async_job(value: str) -> str:
+        calls.append(f"async:{value}")
+        return value
+
+    with pytest.raises(DirectJobExecutionError, match=r"test\.sync"):
+        sync_job("one")
+    with pytest.raises(DirectJobExecutionError, match=r"test\.async"):
+        async_job("two")
+    pending_sync = sync_job.enqueue("one")
+    pending_async = async_job.enqueue("two")
+    assert calls == []
+
+    class Example(Entity):
+        state: str = "new"
+
+        @trigger
+        def receive(self) -> object:
+            return stay(outcome="ok", jobs=(pending_sync, pending_async))
+
+    storage = SQLiteStorage(tmp_path / "jobs.db")
+    storage.migrate()
+    asyncio.run(FastLifecycle(storage).dispatch(Example.receive, entity_id="one"))
+    runner = LocalJobRunner(storage, jobs=[sync_job, async_job])
+    assert asyncio.run(runner.run_one())
+    assert asyncio.run(runner.run_one())
+    assert calls == ["sync:one", "async:two"]
 
 
 def test_decorated_missing_handler_is_detected_at_restart(tmp_path: Path) -> None:

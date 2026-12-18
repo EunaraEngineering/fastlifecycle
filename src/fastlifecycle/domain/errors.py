@@ -7,6 +7,10 @@ class FastLifecycleError(Exception):
     """Base class for all public FastLifecycle errors."""
 
 
+class DirectJobExecutionError(FastLifecycleError):
+    """A decorated job was called directly instead of by a runner."""
+
+
 class TriggerError(FastLifecycleError):
     """Base class for rejected triggers."""
 
