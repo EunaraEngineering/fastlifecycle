@@ -187,11 +187,15 @@ def test_runner_uses_storage_contract_without_sqlite() -> None:
             assert lease_seconds == 60
             return ClaimedJob(1, "notify", "1", {"order": "one"}, "token")
 
-        def complete_job(self, job: ClaimedJob, result: object) -> None:
+        def start_attempt(self, job: ClaimedJob) -> bool:
+            return job.token == "token"
+
+        def complete_job(self, job: ClaimedJob, result: object) -> bool:
             assert job.token == "token"
             self.result = result
+            return True
 
-        def fail_job(self, job: ClaimedJob, error: str) -> None:
+        def fail_job(self, job: ClaimedJob, error: str) -> bool:
             raise AssertionError(error)
 
         def release_job(self, job: ClaimedJob) -> None:
@@ -210,13 +214,19 @@ def test_expired_attempt_cannot_settle_reclaimed_job(tmp_path: Path) -> None:
     asyncio.run(FastLifecycle(storage).dispatch(Order.receive, entity_id="one"))
     old = storage.claim_job(lease_seconds=60)
     assert old is not None
+    assert storage.start_attempt(old)
     with sqlite3.connect(path) as connection:
         connection.execute("UPDATE fastlifecycle_jobs SET lease_until=0")
     current = storage.claim_job(lease_seconds=60)
     assert current is not None
-    storage.complete_job(old, "stale")
-    storage.fail_job(old, "stale")
-    storage.complete_job(current, "current")
+    assert storage.start_attempt(current)
+    assert not storage.complete_job(old, "stale")
+    assert not storage.fail_job(old, "stale")
+    assert storage.complete_job(current, "current")
+    assert [a.status for a in storage.attempts_for_job(job_id=old.id)] == [
+        "abandoned",
+        "succeeded",
+    ]
     with sqlite3.connect(path) as connection:
         assert connection.execute(
             "SELECT status, result_json, attempts FROM fastlifecycle_jobs"

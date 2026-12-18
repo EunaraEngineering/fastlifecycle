@@ -15,6 +15,10 @@ class JobContractError(Exception):
     """A persisted job cannot be interpreted by this runner's handlers."""
 
 
+class JobLeaseLostError(Exception):
+    """A worker lost its lease before starting or settling an attempt."""
+
+
 class LocalJobRunner:
     """Claim and execute one job at a time using a renewable-by-retry lease."""
 
@@ -86,12 +90,18 @@ class LocalJobRunner:
         except JobContractError:
             self.storage.release_job(job)
             raise
+        if not self.storage.start_attempt(job):
+            raise JobLeaseLostError(f"Cannot start job {job.id}: lease lost.")
         try:
             result = handler(**job.payload)
             if inspect.isawaitable(result):
                 result = await result
-            self.storage.complete_job(job, result)
         except Exception as error:
-            self.storage.fail_job(job, f"{type(error).__name__}: {error}")
+            if not self.storage.fail_job(job, f"{type(error).__name__}: {error}"):
+                raise JobLeaseLostError(
+                    f"Cannot fail job {job.id}: lease lost."
+                ) from error
             return True
+        if not self.storage.complete_job(job, result):
+            raise JobLeaseLostError(f"Cannot complete job {job.id}: lease lost.")
         return True
