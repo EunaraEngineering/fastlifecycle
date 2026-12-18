@@ -27,7 +27,7 @@ from fastlifecycle.domain.errors import (
 from fastlifecycle.domain.serialization import decode_json as _decode
 from fastlifecycle.domain.serialization import encode_json as _encode
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 def _timestamp() -> str:
@@ -47,6 +47,19 @@ class JobRecord:
     definition_version: str
     status: str
     attempts: int
+    legacy_attempts: int
+    error: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class AttemptRecord:
+    """Experimental inspection record for one authorized job invocation."""
+
+    job_id: int
+    number: int
+    status: str
+    started_at: datetime
+    finished_at: datetime | None
     error: str | None
 
 
@@ -143,6 +156,9 @@ class SQLiteStorage:
                 if version < 4:
                     self._apply_v4(connection)
                     version = 4
+                if version < 5:
+                    self._apply_v5(connection)
+                    version = 5
                 connection.execute("DELETE FROM fastlifecycle_schema_version")
                 connection.execute(
                     "INSERT INTO fastlifecycle_schema_version(version) VALUES (?)",
@@ -284,6 +300,57 @@ class SQLiteStorage:
             "(entity_type, entity_id, entity_version, id)"
         )
 
+    @staticmethod
+    def _apply_v5(connection: sqlite3.Connection) -> None:
+        """Preserve the aggregate baseline without fabricating old attempts."""
+        connection.execute(
+            "ALTER TABLE fastlifecycle_jobs ADD COLUMN legacy_attempts "
+            "INTEGER NOT NULL DEFAULT 0"
+        )
+        connection.execute("UPDATE fastlifecycle_jobs SET legacy_attempts = attempts")
+        connection.execute(
+            "CREATE TABLE fastlifecycle_job_attempts ("
+            "job_id INTEGER NOT NULL REFERENCES fastlifecycle_jobs(id), "
+            "number INTEGER NOT NULL CHECK(number > 0), "
+            "status TEXT NOT NULL CHECK(status IN "
+            "('running', 'succeeded', 'failed', 'abandoned')), "
+            "started_at TEXT NOT NULL, finished_at TEXT, error TEXT, "
+            "PRIMARY KEY(job_id, number))"
+        )
+
+    def attempts_for_job(
+        self, *, job_id: int, after_number: int = 0, limit: int = 100
+    ) -> list[AttemptRecord]:
+        """Return an experimental page of recorded attempts ordered by number."""
+        if job_id < 1 or after_number < 0 or not 1 <= limit <= 1000:
+            raise ValueError(
+                "job_id must be positive, after_number non-negative, "
+                "and limit between 1 and 1000"
+            )
+        self.check_compatible()
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT job_id, number, status, started_at, finished_at, error "
+                "FROM fastlifecycle_job_attempts WHERE job_id = ? AND number > ? "
+                "ORDER BY number LIMIT ?",
+                (job_id, after_number, limit),
+            ).fetchall()
+        return [
+            AttemptRecord(
+                job_id=int(row["job_id"]),
+                number=int(row["number"]),
+                status=str(row["status"]),
+                started_at=datetime.fromisoformat(str(row["started_at"])),
+                finished_at=(
+                    datetime.fromisoformat(str(row["finished_at"]))
+                    if row["finished_at"] is not None
+                    else None
+                ),
+                error=str(row["error"]) if row["error"] is not None else None,
+            )
+            for row in rows
+        ]
+
     def jobs_for_entity(
         self,
         *,
@@ -306,7 +373,7 @@ class SQLiteStorage:
         sql = (
             "SELECT j.id, j.entity_type, j.entity_id, j.entity_version, "
             "h.id AS history_id, j.name, j.definition_version, j.status, "
-            "j.attempts, j.error FROM fastlifecycle_jobs j "
+            "j.attempts, j.legacy_attempts, j.error FROM fastlifecycle_jobs j "
             "JOIN fastlifecycle_history h ON h.entity_type = j.entity_type "
             "AND h.entity_id = j.entity_id AND h.version = j.entity_version "
             "WHERE j.entity_type = ? AND j.entity_id = ? AND j.id > ?"
@@ -330,6 +397,7 @@ class SQLiteStorage:
                 definition_version=str(row["definition_version"]),
                 status=str(row["status"]),
                 attempts=int(row["attempts"]),
+                legacy_attempts=int(row["legacy_attempts"]),
                 error=str(row["error"]) if row["error"] is not None else None,
             )
             for row in rows
@@ -408,10 +476,10 @@ class SQLiteStorage:
         """Claim one pending or expired job in a SQLite write transaction."""
         self.check_compatible()
         token = uuid.uuid4().hex
-        now = time.time()
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
+                now = time.time()
                 row = connection.execute(
                     "SELECT * FROM fastlifecycle_jobs WHERE status = 'pending' OR "
                     "(status = 'running' AND lease_until <= ?) ORDER BY id LIMIT 1",
@@ -421,8 +489,13 @@ class SQLiteStorage:
                     connection.execute("COMMIT")
                     return None
                 connection.execute(
+                    "UPDATE fastlifecycle_job_attempts SET status = 'abandoned', "
+                    "finished_at = ? WHERE job_id = ? AND status = 'running'",
+                    (_timestamp(), row["id"]),
+                )
+                connection.execute(
                     "UPDATE fastlifecycle_jobs SET status = 'running', "
-                    "attempts = attempts + 1, lease_token = ?, lease_until = ? "
+                    "lease_token = ?, lease_until = ? "
                     "WHERE id = ?",
                     (token, now + lease_seconds, row["id"]),
                 )
@@ -439,35 +512,95 @@ class SQLiteStorage:
                 connection.execute("ROLLBACK")
                 raise
 
-    def complete_job(self, job: ClaimedJob, result: object) -> None:
-        """Store the result if the attempt still owns the lease."""
-        result_json = _encode(result)
+    def start_attempt(self, job: ClaimedJob) -> bool:
+        """Authorize an invocation only while the worker owns a live lease."""
         with self._connect() as connection:
-            connection.execute(
-                "UPDATE fastlifecycle_jobs SET status = 'completed', result_json = ?, "
-                "error = NULL, lease_token = NULL, lease_until = NULL "
-                "WHERE id = ? AND lease_token = ?",
-                (result_json, job.id, job.token),
-            )
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                updated = connection.execute(
+                    "UPDATE fastlifecycle_jobs SET attempts = attempts + 1 "
+                    "WHERE id = ? AND status = 'running' AND lease_token = ? "
+                    "AND lease_until > ? AND NOT EXISTS (SELECT 1 FROM "
+                    "fastlifecycle_job_attempts WHERE job_id = ? "
+                    "AND status = 'running')",
+                    (job.id, job.token, time.time(), job.id),
+                )
+                if updated.rowcount == 0:
+                    connection.execute("COMMIT")
+                    return False
+                connection.execute(
+                    "INSERT INTO fastlifecycle_job_attempts "
+                    "(job_id, number, status, started_at) "
+                    "SELECT id, attempts, 'running', ? FROM fastlifecycle_jobs "
+                    "WHERE id = ?",
+                    (_timestamp(), job.id),
+                )
+                connection.execute("COMMIT")
+                return True
+            except BaseException:
+                connection.execute("ROLLBACK")
+                raise
 
-    def fail_job(self, job: ClaimedJob, error: str) -> None:
-        """Return a failed attempt to pending if it still owns the lease."""
+    def _settle_job(
+        self, job: ClaimedJob, *, status: str, result: str | None, error: str | None
+    ) -> bool:
         with self._connect() as connection:
-            connection.execute(
-                "UPDATE fastlifecycle_jobs SET status = 'pending', error = ?, "
-                "lease_token = NULL, lease_until = NULL "
-                "WHERE id = ? AND lease_token = ?",
-                (error, job.id, job.token),
-            )
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                updated = connection.execute(
+                    "UPDATE fastlifecycle_jobs SET status = ?, result_json = ?, "
+                    "error = ?, lease_token = NULL, lease_until = NULL "
+                    "WHERE id = ? AND status = 'running' AND lease_token = ? "
+                    "AND lease_until > ? AND EXISTS (SELECT 1 FROM "
+                    "fastlifecycle_job_attempts WHERE job_id = ? "
+                    "AND status = 'running')",
+                    (
+                        "completed" if status == "succeeded" else "pending",
+                        result,
+                        error,
+                        job.id,
+                        job.token,
+                        time.time(),
+                        job.id,
+                    ),
+                )
+                if updated.rowcount == 0:
+                    connection.execute("COMMIT")
+                    return False
+                connection.execute(
+                    "UPDATE fastlifecycle_job_attempts SET status = ?, "
+                    "finished_at = ?, "
+                    "error = ? WHERE job_id = ? AND status = 'running'",
+                    (status, _timestamp(), error, job.id),
+                )
+                connection.execute("COMMIT")
+                return True
+            except BaseException:
+                connection.execute("ROLLBACK")
+                raise
+
+    def complete_job(self, job: ClaimedJob, result: object) -> bool:
+        """Complete the job and attempt atomically if the lease is still valid."""
+        try:
+            encoded = _encode(result)
+        except TypeError as error:
+            return self.fail_job(job, f"{type(error).__name__}: {error}")
+        return self._settle_job(job, status="succeeded", result=encoded, error=None)
+
+    def fail_job(self, job: ClaimedJob, error: str) -> bool:
+        """Record failure and return to pending if the lease is still valid."""
+        return self._settle_job(job, status="failed", result=None, error=error)
 
     def release_job(self, job: ClaimedJob) -> None:
-        """Release a claim without changing its prior execution history."""
+        """Release a claim that has not started an attempt."""
         with self._connect() as connection:
             connection.execute(
                 "UPDATE fastlifecycle_jobs SET status = 'pending', "
-                "attempts = attempts - 1, lease_token = NULL, lease_until = NULL "
-                "WHERE id = ? AND lease_token = ?",
-                (job.id, job.token),
+                "lease_token = NULL, lease_until = NULL "
+                "WHERE id = ? AND status = 'running' AND lease_token = ? "
+                "AND NOT EXISTS (SELECT 1 FROM fastlifecycle_job_attempts "
+                "WHERE job_id = ? AND status = 'running')",
+                (job.id, job.token, job.id),
             )
 
     def find_command(

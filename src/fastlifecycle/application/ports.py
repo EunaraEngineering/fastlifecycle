@@ -66,10 +66,13 @@ class JobStorage(Protocol):
     def claim_job(self, *, lease_seconds: float) -> ClaimedJob | None:
         """Atomically claim an eligible job."""
 
-    def complete_job(self, job: ClaimedJob, result: object) -> None:
+    def start_attempt(self, job: ClaimedJob) -> bool:
+        """Start an attempt if the claim still owns a live lease."""
+
+    def complete_job(self, job: ClaimedJob, result: object) -> bool:
         """Complete the job only if its lease token still matches."""
 
-    def fail_job(self, job: ClaimedJob, error: str) -> None:
+    def fail_job(self, job: ClaimedJob, error: str) -> bool:
         """Return the job to pending only if its lease token still matches."""
 
     def pending_jobs(self) -> list[PendingJob]:

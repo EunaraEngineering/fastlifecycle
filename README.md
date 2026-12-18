@@ -201,20 +201,32 @@ error. Supply `entity_version` to filter, `limit` (1–1000, default 100) to bou
 results, and the last returned `id` as `after_id` for the next page. Pages are
 independent reads, not a single snapshot. Payloads and results are omitted;
 errors may contain sensitive application data and must be handled accordingly.
-The count and last error are aggregates, not an attempt history.
+The count includes attempts made before schema version 5; `legacy_attempts`
+identifies how many have no individual records. For a job summary, use
+`storage.attempts_for_job(job_id=summary.id)` to inspect newer attempts, ordered
+by number. `limit` (1–1000, default 100) and `after_number` paginate independent
+reads. Each record includes status, UTC start and finish times, and error when
+available; errors may contain sensitive application data. Missing pre-migration
+attempt details are not reconstructed.
 
 The SQLite schema migration verifies that each job has one matching history
 origin and rejects missing or duplicate history with an error instead of
 choosing an origin. Stop old application and worker processes before migrating
-and restart them with the new package. The adapter enables SQLite foreign keys;
+and restart them with the new package. Schema version 5 preserves existing
+attempt counts as a legacy baseline; it cannot reconstruct their details. The adapter enables SQLite foreign keys;
 external SQL clients must enable `PRAGMA foreign_keys = ON` on their own
 connections to enforce the same relationship.
 Existing top-level SQLite imports remain available and load the adapter lazily.
 
-The runner claims one pending or expired job with a lease. Failures return it to
-pending immediately; attempts, last error and result are queryable in
-`fastlifecycle_jobs`. There is no backoff, retry limit, lease renewal or worker
-service. A crash or lease expiry can cause concurrent or repeated execution,
+The runner claims one pending or expired job with a lease and records an attempt
+after validating its contract, before invoking the handler. A recorded start
+therefore does not prove that the handler ran. Success and failure update the
+job and attempt together; failure returns the job to pending immediately. When
+an expired job is reclaimed, an open recorded attempt becomes `abandoned`; its
+external effect may still have happened. An expired or replaced claimant cannot
+settle an attempt and the runner raises
+`fastlifecycle.execution.jobs.JobLeaseLostError`. There is no backoff, retry
+limit, lease renewal or worker service. A crash or lease expiry can cause concurrent or repeated execution,
 including after an external effect succeeds. Handlers must protect their own
 effects against duplicates. This prototype has not established production
 multi-process delivery guarantees. Do not put secrets in payloads or errors.

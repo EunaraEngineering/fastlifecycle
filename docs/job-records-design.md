@@ -2,8 +2,9 @@
 
 ## Status and scope
 
-This document mixes the implemented SQLite origin and inspection slice with a
-proposed attempt and recovery design. It is not a production guarantee. The goal is
+This document describes the SQLite origin and attempt-record slices and a
+proposed worker and recovery design. It is not a production guarantee. The
+README specifies the implemented behavior and limits. The goal is
 to inspect work from the entity that produced it and preserve enough evidence
 to recover it after worker failures. It does not design a broker, a job DAG,
 a scheduler, or a public storage plugin interface.
@@ -15,7 +16,7 @@ requirements.
 
 ## Existing prototype
 
-SQLite schema version 4 stores jobs with entity type, ID, and committed entity
+SQLite schema version 5 stores jobs with entity type, ID, and committed entity
 version, definition name and version, JSON payload, status, attempt count, lease
 token and deadline, result, and last error. Jobs are inserted in the same
 transaction as the accepted trigger and history. That version links a
@@ -27,9 +28,9 @@ provides bounded inspection of job summaries.
 The local runner claims pending or expired jobs and uses the lease token to
 avoid overwriting a subsequently claimed job. It increments a counter when it
 claims and reverses that increment when it releases an incompatible definition.
-It has no per-attempt records, retry delay or limit, lease renewal, operational
-worker service, or production multi-process guarantee. Failure replaces the
-last error; prior failures and timestamps cannot be reconstructed. See the
+It stores new attempts individually and preserves pre-migration counts as a
+legacy baseline without fabricating old details. It has no retry delay or limit,
+lease renewal, operational worker service, or production multi-process guarantee. See the
 README for the complete current boundary and tests.
 
 ## Proposed records

@@ -137,3 +137,6 @@ def test_crashed_worker_job_recovered_after_lease_expiry(tmp_path: Path) -> None
         assert connection.execute(
             "SELECT status, attempts FROM fastlifecycle_jobs"
         ).fetchone() == ("completed", 2)
+        assert connection.execute(
+            "SELECT number, status FROM fastlifecycle_job_attempts ORDER BY number"
+        ).fetchall() == [(1, "abandoned"), (2, "succeeded")]
