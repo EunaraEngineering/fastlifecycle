@@ -187,6 +187,9 @@ service. A crash or lease expiry can cause concurrent or repeated execution,
 including after an external effect succeeds. Handlers must protect their own
 effects against duplicates. This prototype has not established production
 multi-process delivery guarantees. Do not put secrets in payloads or errors.
+Integration tests exercise competing local processes and recovery after a worker
+process exits following an external effect; they demonstrate that effect can be
+repeated and do not establish production delivery guarantees.
 
 ### Triggers, decisions, guards, and invariants
 
