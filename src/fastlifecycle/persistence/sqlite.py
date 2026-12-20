@@ -27,7 +27,7 @@ from fastlifecycle.domain.errors import (
 from fastlifecycle.domain.serialization import decode_json as _decode
 from fastlifecycle.domain.serialization import encode_json as _encode
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 def _timestamp() -> str:
@@ -159,6 +159,11 @@ class SQLiteStorage:
                 if version < 5:
                     self._apply_v5(connection)
                     version = 5
+                if version < 6:
+                    from .process_sqlite import migrate_process_schema
+
+                    migrate_process_schema(connection)
+                    version = 6
                 connection.execute("DELETE FROM fastlifecycle_schema_version")
                 connection.execute(
                     "INSERT INTO fastlifecycle_schema_version(version) VALUES (?)",
