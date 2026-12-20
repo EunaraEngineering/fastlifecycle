@@ -24,9 +24,10 @@ documentation, and progressive adoption in existing Python applications.
 FastLifecycle 0.1.0 provides the SQLite/local MVP: typed entities,
 public triggers with resolved outcomes, guards and invariants, explicit SQLite schema
 migrations, optimistic versions, append-only transition history, and command
-idempotency. An experimental SQLite job prototype is available through internal
-modules; PostgreSQL, production workers, outbox delivery, and guaranteed
-recovery of external effects are not part of this release.
+idempotency. An experimental standalone SQLite process scheduler and a separate
+trigger-derived job prototype are available; PostgreSQL, production workers,
+outbox delivery, and guaranteed recovery of external effects are not part of
+this release.
 
 ## Why FastLifecycle?
 
@@ -46,8 +47,9 @@ pending ──confirm_payment──▶ paid ──begin_fulfillment──▶ ful
    └──────────────────────────── cancel ───────────────────────────▶ cancelled
 ```
 
-The entity lifecycle can contain cycles. Trigger-derived job DAGs are a
-separate concern; the experimental runner does not model job dependencies.
+The entity lifecycle can contain cycles. Job dependency graphs are a separate
+concern. The standalone scheduler described below is independent of entities;
+the experimental trigger-derived runner does not model job dependencies.
 
 ## Quickstart
 
@@ -117,6 +119,90 @@ The local executor awaits the trigger handler, then persists the successful
 state change in a short SQLite transaction. External effects inside a
 trigger are therefore not part of that transaction and must be designed for
 retries by the application. The MVP provides no durable background execution.
+
+### Standalone process scheduler
+
+The experimental scheduler runs a job or a composition independently of an
+entity. Migrate SQLite explicitly, register each job once per application
+process, then start a worker task and schedule processes:
+
+```python
+import asyncio
+
+from fastlifecycle import Scheduler, Worker, job, parallel, sequence
+from fastlifecycle.persistence.sqlite import SQLiteStorage
+
+
+@job(name="example.increment", version="1")
+def increment(value: int) -> int:
+    return value + 1
+
+
+@job(name="example.double", version="1")
+async def double(value: int) -> int:
+    return value * 2
+
+
+@job(name="example.sum", version="1")
+def sum_results(values: list[int]) -> int:
+    return sum(values)
+
+
+async def main() -> None:
+    storage = SQLiteStorage("fastlifecycle.db")
+    storage.migrate()  # In production run migrations as a deployment step.
+    scheduler = Scheduler(storage)
+    scheduler.register(increment, double, sum_results)
+    worker_task = asyncio.create_task(Worker(scheduler).run())
+    try:
+        process = sequence(parallel(increment, double), sum_results)
+        execution = await scheduler.schedule(process, input=4)
+        assert await execution.wait() == 13
+    finally:
+        worker_task.cancel()
+        await asyncio.gather(worker_task, return_exceptions=True)
+
+
+asyncio.run(main())
+```
+
+`sequence` passes each result to the next step; `parallel` gives every branch
+the same input and returns a JSON list of results in declaration order. Both
+can be nested, and a job itself can be scheduled. Handlers accept one positional
+input and must accept its JSON representation; inputs and results must be
+JSON-compatible. The scheduler validates root inputs before scheduling and
+validates intermediate inputs before invoking each job. Register compatible
+job names and versions in every worker that should process them. Missing
+registrations leave those jobs pending. Keep old definitions available while
+jobs for those versions remain unfinished.
+
+`schedule` persists the process graph, inputs, and dependencies atomically. An
+optional `idempotency_key` is global to this database: repeating the same key
+with the same graph and input returns the original execution, including a
+failed one; a different graph or input raises `ValueError`. `get_execution(id)`
+returns a handle to an existing process; `wait()` polls until completion or
+raises `ProcessFailedError`. A worker runs one job at a time; run multiple
+workers for parallelism. A failed handler fails its process immediately and
+blocks pending jobs; already running parallel jobs can finish. Handler errors
+are not automatically retried in this version.
+
+Jobs, dependency edges and attempt history are stored in the
+`fastlifecycle_process*` SQLite tables. Workers atomically claim ready jobs,
+renew their leases while running, and fence settlement with a per-attempt token.
+Expired leases are reclaimed and their prior attempts marked abandoned. A
+worker that loses its lease raises `LeaseLostError`; a service using `run()`
+should supervise and restart it. Synchronous handlers run in a separate thread
+pool from storage coordination. Async handlers must not block the event loop;
+CPU-heavy code may still delay coordination and should be isolated by the
+application. Cancellation cannot forcibly stop a running thread or undo an
+external effect.
+
+Lease expiry or a crash can cause the same handler and external effect to run
+more than once. Protect effects with application-level idempotency, using stable
+identifiers included in job inputs where needed. SQLite is the only backend;
+the multi-process tests exercise local coordination and crash recovery, not a
+production distributed deployment. Process scheduling is not yet integrated
+atomically with entity transitions. Do not put secrets in payloads or errors.
 
 ### Experimental derived jobs
 

@@ -28,6 +28,14 @@ from .domain import (
     trigger,
 )
 from .execution import LocalExecution
+from .execution.process import parallel, sequence
+from .execution.scheduler import (
+    LeaseLostError,
+    ProcessExecution,
+    ProcessFailedError,
+    Scheduler,
+    Worker,
+)
 
 if TYPE_CHECKING:
     from .persistence.sqlite import SCHEMA_VERSION, SQLiteSettings, SQLiteStorage
@@ -57,20 +65,27 @@ __all__ = (
     "InvalidStateError",
     "InvalidTriggerDecisionError",
     "InvariantError",
+    "LeaseLostError",
     "LocalExecution",
+    "ProcessExecution",
+    "ProcessFailedError",
     "SQLiteSettings",
     "SQLiteStorage",
+    "Scheduler",
     "SchemaNotReadyError",
     "Trigger",
     "TriggerDecision",
     "TriggerError",
     "TriggerInputError",
     "UnsupportedSchemaError",
+    "Worker",
     "__version__",
     "invariant",
     "job",
     "lifecycle_from_environment",
+    "parallel",
     "redact",
+    "sequence",
     "stay",
     "transition_to",
     "trigger",

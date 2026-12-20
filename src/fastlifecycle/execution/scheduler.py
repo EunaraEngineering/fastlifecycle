@@ -1,0 +1,208 @@
+"""Standalone process scheduling and local asynchronous workers."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+from fastlifecycle.domain.entity import JobDefinition
+from fastlifecycle.execution.planning import compile_plan
+from fastlifecycle.execution.process import Executable
+
+if TYPE_CHECKING:
+    from fastlifecycle.persistence.process_sqlite import Claim, SQLiteProcessStorage
+    from fastlifecycle.persistence.sqlite import SQLiteStorage
+
+
+class LeaseLostError(RuntimeError):
+    """A job attempt no longer owns a valid lease."""
+
+
+class ProcessFailedError(RuntimeError):
+    """A process terminated after a job failed."""
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessExecution:
+    """A handle for observing a persisted process."""
+
+    id: str
+    _storage: SQLiteProcessStorage
+
+    async def status(self) -> tuple[str, Any, str | None]:
+        """Return status, result and error from storage."""
+        return await asyncio.to_thread(self._storage.get, self.id)
+
+    async def wait(self, *, poll_interval: float = 0.1) -> Any:
+        """Wait for a terminal result while a worker executes separately."""
+        if poll_interval <= 0:
+            raise ValueError("poll_interval must be positive")
+        while True:
+            status, result, error = await self.status()
+            if status == "succeeded":
+                return result
+            if status == "failed":
+                raise ProcessFailedError(f"Process {self.id} failed: {error}")
+            await asyncio.sleep(poll_interval)
+
+
+class Scheduler:
+    """Register executable jobs and schedule independent processes in SQLite."""
+
+    def __init__(self, storage: SQLiteStorage) -> None:
+        from fastlifecycle.persistence.process_sqlite import SQLiteProcessStorage
+
+        self._storage = SQLiteProcessStorage(storage)
+        self._jobs: dict[tuple[str, str], JobDefinition[..., Any]] = {}
+
+    def register(self, *jobs: JobDefinition[..., Any]) -> None:
+        """Register single-input handlers; each name and version must be unique."""
+        pending = dict(self._jobs)
+        for job in jobs:
+            key = (job.name, job.definition_version)
+            if key in pending:
+                raise ValueError(f"Duplicate job registration: {key!r}")
+            try:
+                inspect.signature(job._function).bind(object())
+            except TypeError as error:
+                raise TypeError(f"Job {job.name!r} must accept one input") from error
+            pending[key] = job
+        self._jobs = pending
+
+    async def schedule(
+        self,
+        executable: Executable,
+        *,
+        input: object,
+        idempotency_key: str | None = None,
+    ) -> ProcessExecution:
+        """Persist a process atomically; every job must be registered locally."""
+        if idempotency_key == "":
+            raise ValueError("idempotency_key must not be empty")
+        plan = compile_plan(executable)
+        for job in plan.jobs:
+            key = (job.name, job.version)
+            if key not in self._jobs:
+                raise ValueError(f"Unregistered job {key!r}")
+            if not job.dependencies:
+                self._jobs[key].enqueue(input)
+        process_id = await asyncio.to_thread(
+            self._storage.schedule, plan, input, idempotency_key
+        )
+        return ProcessExecution(process_id, self._storage)
+
+    def get_execution(self, process_id: str) -> ProcessExecution:
+        """Construct a handle for a previously scheduled execution."""
+        return ProcessExecution(process_id, self._storage)
+
+
+_HANDLERS = ThreadPoolExecutor(thread_name_prefix="fastlifecycle-job")
+
+
+class Worker:
+    """Claim and execute jobs with a renewable, fenced lease."""
+
+    def __init__(
+        self,
+        scheduler: Scheduler,
+        *,
+        lease_seconds: float = 30,
+        heartbeat_seconds: float = 10,
+    ) -> None:
+        if lease_seconds <= 0 or not 0 < heartbeat_seconds < lease_seconds:
+            raise ValueError(
+                "heartbeat_seconds must be positive and less than lease_seconds"
+            )
+        self.scheduler = scheduler
+        self.lease_seconds = lease_seconds
+        self.heartbeat_seconds = heartbeat_seconds
+
+    async def _heartbeat(self, claim: Claim) -> None:
+        while True:
+            await asyncio.sleep(self.heartbeat_seconds)
+            try:
+                valid = await asyncio.to_thread(
+                    self.scheduler._storage.renew, claim, self.lease_seconds
+                )
+            except Exception as error:
+                raise LeaseLostError(f"Cannot renew job {claim.id} lease") from error
+            if not valid:
+                raise LeaseLostError(f"Job {claim.id} lost its lease")
+
+    async def _invoke(self, claim: Claim) -> Any:
+        definition = self.scheduler._jobs[(claim.name, claim.version)]
+        payload = definition.enqueue(claim.input).payload
+        handler = definition._function
+        if inspect.iscoroutinefunction(handler):
+            return await handler(**payload)
+        from functools import partial
+
+        result = await asyncio.get_running_loop().run_in_executor(
+            _HANDLERS, partial(handler, **payload)
+        )
+        if inspect.isawaitable(result):
+            return await result
+        return result
+
+    async def run_one(self) -> bool:
+        """Execute one available job; return false when no job is ready."""
+        claim = await asyncio.to_thread(
+            self.scheduler._storage.claim, set(self.scheduler._jobs), self.lease_seconds
+        )
+        if claim is None:
+            return False
+        heartbeat = asyncio.create_task(self._heartbeat(claim))
+        invocation = asyncio.create_task(self._invoke(claim))
+        try:
+            done, _ = await asyncio.wait(
+                (heartbeat, invocation), return_when=asyncio.FIRST_COMPLETED
+            )
+            if heartbeat in done:
+                await heartbeat
+            try:
+                result = await invocation
+                error = None
+            except Exception as exc:
+                result = None
+                error = f"{type(exc).__name__}: {exc}"
+            heartbeat.cancel()
+            with suppress(asyncio.CancelledError):
+                await heartbeat
+            try:
+                settled = await asyncio.to_thread(
+                    self.scheduler._storage.settle, claim, result, error
+                )
+            except TypeError as exc:
+                settled = await asyncio.to_thread(
+                    self.scheduler._storage.settle,
+                    claim,
+                    None,
+                    f"{type(exc).__name__}: {exc}",
+                )
+            if not settled:
+                raise LeaseLostError(f"Job {claim.id} lost its lease")
+            return True
+        finally:
+            heartbeat.cancel()
+            invocation.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await heartbeat
+            # A synchronous handler in a thread cannot be forcibly stopped.
+            invocation.add_done_callback(_consume_result)
+
+    async def run(self, *, poll_interval: float = 0.1) -> None:
+        """Poll for work until this task is cancelled."""
+        if poll_interval <= 0:
+            raise ValueError("poll_interval must be positive")
+        while True:
+            if not await self.run_one():
+                await asyncio.sleep(poll_interval)
+
+
+def _consume_result(task: asyncio.Task[Any]) -> None:
+    with suppress(asyncio.CancelledError, Exception):
+        task.result()
