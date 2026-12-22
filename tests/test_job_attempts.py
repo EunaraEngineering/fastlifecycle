@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from fastlifecycle import Entity, FastLifecycle, stay, trigger
+from fastlifecycle import Entity, FastLifecycle, flow, stay
 from fastlifecycle.application.models import ClaimedJob
 from fastlifecycle.domain.entity import Job
 from fastlifecycle.execution.jobs import (
@@ -20,7 +20,7 @@ from fastlifecycle.persistence.sqlite import SQLiteStorage
 class Order(Entity):
     state: str = "new"
 
-    @trigger
+    @flow
     def receive(self) -> object:
         return stay(outcome="ok", jobs=(Job("notify", "1", {}),))
 

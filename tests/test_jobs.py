@@ -13,9 +13,9 @@ from fastlifecycle import (
     Entity,
     FastLifecycle,
     SQLiteStorage,
+    flow,
     job,
     stay,
-    trigger,
 )
 from fastlifecycle.application.models import ClaimedJob, PendingJob
 from fastlifecycle.domain.entity import Job
@@ -30,7 +30,7 @@ async def notify_order(order: str, *, urgent: bool = False) -> str:
 class DecoratedOrder(Entity):
     state: str = "new"
 
-    @trigger
+    @flow
     def receive(self, order: str) -> object:
         return stay(
             outcome="received", jobs=(notify_order.enqueue(order, urgent=True),)
@@ -59,11 +59,11 @@ def list_job(values: list[int]) -> int:
 class PayloadOrder(Entity):
     state: str = "new"
 
-    @trigger
+    @flow
     def tuple_payload(self) -> object:
         return stay(outcome="accepted", jobs=(tuple_job.enqueue((1, 2)),))
 
-    @trigger
+    @flow
     def list_payload(self) -> object:
         return stay(outcome="accepted", jobs=(list_job.enqueue([1, 2]),))
 
@@ -71,7 +71,7 @@ class PayloadOrder(Entity):
 class Order(Entity):
     state: str = "new"
 
-    @trigger
+    @flow
     def receive(self) -> object:
         return stay(outcome="received", jobs=(Job("notify", "1", {"order": "one"}),))
 
@@ -162,7 +162,7 @@ def test_invalid_job_payload_does_not_commit(tmp_path: Path) -> None:
     class Invalid(Entity):
         state: str = "new"
 
-        @trigger
+        @flow
         def receive(self) -> object:
             return stay(outcome="ok", jobs=(Job("bad", "1", {"x": object()}),))
 
@@ -354,7 +354,7 @@ def test_decorated_versions_and_default_identity(tmp_path: Path) -> None:
     class VersionedOrder(Entity):
         state: str = "new"
 
-        @trigger
+        @flow
         def receive(self) -> object:
             return stay(
                 outcome="received",
@@ -373,7 +373,7 @@ def test_decorated_versions_and_default_identity(tmp_path: Path) -> None:
         ).fetchall() == [("1", "completed"), ("2", "completed")]
 
 
-def test_jobs_cannot_be_called_directly_but_can_be_enqueued_outside_trigger(
+def test_jobs_cannot_be_called_directly_but_can_be_enqueued_outside_flow(
     tmp_path: Path,
 ) -> None:
     calls: list[str] = []
@@ -399,7 +399,7 @@ def test_jobs_cannot_be_called_directly_but_can_be_enqueued_outside_trigger(
     class Example(Entity):
         state: str = "new"
 
-        @trigger
+        @flow
         def receive(self) -> object:
             return stay(outcome="ok", jobs=(pending_sync, pending_async))
 

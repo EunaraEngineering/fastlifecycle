@@ -1,4 +1,4 @@
-"""Typed entity primitives and trigger-driven lifecycle validation."""
+"""Typed entity primitives and flow-driven lifecycle validation."""
 
 from __future__ import annotations
 
@@ -24,10 +24,10 @@ from typing import (
 
 from .errors import (
     DirectJobExecutionError,
+    FlowInputError,
     GuardRejectedError,
-    InvalidTriggerDecisionError,
+    InvalidFlowDecisionError,
     InvariantError,
-    TriggerInputError,
 )
 from .serialization import decode_json, encode_json
 
@@ -39,8 +39,8 @@ JobReturn = TypeVar("JobReturn")
 
 
 @dataclass(frozen=True, slots=True)
-class TriggerDecision:
-    """The explicit business outcome produced by one accepted trigger."""
+class FlowDecision:
+    """The explicit business outcome produced by one accepted flow."""
 
     outcome: str
     result: Any = None
@@ -87,7 +87,7 @@ class JobDefinition(Generic[JobParams, JobReturn]):
     def __call__(self, *args: JobParams.args, **kwargs: JobParams.kwargs) -> NoReturn:
         raise DirectJobExecutionError(
             f"Cannot execute job {self.name!r} directly; use its enqueue(...) "
-            "method in a trigger and execute it with a job runner."
+            "method in a flow and execute it with a job runner."
         )
 
     def enqueue(self, *args: JobParams.args, **kwargs: JobParams.kwargs) -> Job:
@@ -162,18 +162,18 @@ def transition_to(
     outcome: str,
     result: Any = None,
     jobs: tuple[Job, ...] = (),
-) -> TriggerDecision:
+) -> FlowDecision:
     """Return a decision that moves the entity to ``target_state``."""
-    return TriggerDecision(
+    return FlowDecision(
         outcome=outcome, result=result, target_state=target_state, jobs=jobs
     )
 
 
 def stay(
     *, outcome: str, result: Any = None, jobs: tuple[Job, ...] = ()
-) -> TriggerDecision:
-    """Return an accepted trigger decision that leaves the state unchanged."""
-    return TriggerDecision(outcome=outcome, result=result, jobs=jobs)
+) -> FlowDecision:
+    """Return an accepted flow decision that leaves the state unchanged."""
+    return FlowDecision(outcome=outcome, result=result, jobs=jobs)
 
 
 def _type_name(annotation: object) -> str:
@@ -181,7 +181,7 @@ def _type_name(annotation: object) -> str:
 
 
 def _matches_type(value: object, annotation: object) -> bool:
-    """Provide pragmatic runtime checks for trigger input annotations."""
+    """Provide pragmatic runtime checks for flow input annotations."""
     if annotation is Any or annotation is inspect.Signature.empty:
         return True
     if annotation is None or annotation is type(None):
@@ -244,18 +244,18 @@ class Entity:
 
     def __setattr__(self, name: str, value: object) -> None:
         if name == "state" and "state" in self.__dict__:
-            raise InvalidTriggerDecisionError(
+            raise InvalidFlowDecisionError(
                 f"{type(self).__name__} {self.__dict__.get('_entity_id')!r} "
                 "modified state directly; "
-                "dispatch a trigger that returns transition_to(...) instead."
+                "dispatch a flow that returns transition_to(...) instead."
             )
         super().__setattr__(name, value)
 
     def __delattr__(self, name: str) -> None:
         if name == "state":
-            raise InvalidTriggerDecisionError(
+            raise InvalidFlowDecisionError(
                 f"Cannot delete state from {type(self).__name__}; "
-                "dispatch a trigger that returns transition_to(...) instead."
+                "dispatch a flow that returns transition_to(...) instead."
             )
         super().__delattr__(name)
 
@@ -308,7 +308,7 @@ class Entity:
         return self._entity_id
 
 
-class Trigger:
+class Flow:
     """A public lifecycle contract whose handler resolves its outcome."""
 
     def __init__(
@@ -338,7 +338,7 @@ class Trigger:
         self.name = name
 
     @overload
-    def __get__(self, instance: None, owner: type[Entity]) -> Trigger: ...
+    def __get__(self, instance: None, owner: type[Entity]) -> Flow: ...
 
     @overload
     def __get__(
@@ -347,32 +347,32 @@ class Trigger:
 
     def __get__(
         self, instance: Entity | None, owner: type[Entity]
-    ) -> Trigger | Callable[..., object]:
+    ) -> Flow | Callable[..., object]:
         if instance is None:
             return self
-        raise TriggerInputError(
-            f"Cannot call trigger {self.name!r} directly on "
+        raise FlowInputError(
+            f"Cannot call flow {self.name!r} directly on "
             f"{type(instance).__name__} {instance.entity_id!r}; use "
             f"lifecycle.dispatch({type(instance).__name__}.{self.name}, "
             "entity_id=..., ...)."
         )
 
     def __set__(self, instance: Entity, value: object) -> None:
-        raise TriggerInputError(
-            f"Cannot replace trigger {self.name!r} on {type(instance).__name__}."
+        raise FlowInputError(
+            f"Cannot replace flow {self.name!r} on {type(instance).__name__}."
         )
 
     def __delete__(self, instance: Entity) -> None:
-        raise TriggerInputError(
-            f"Cannot delete trigger {self.name!r} on {type(instance).__name__}."
+        raise FlowInputError(
+            f"Cannot delete flow {self.name!r} on {type(instance).__name__}."
         )
 
     def validate_arguments(self, values: dict[str, object]) -> None:
         try:
             bound = self.signature.bind(None, **values)
         except TypeError as error:
-            raise TriggerInputError(
-                f"Invalid input for trigger {self.name!r}: {error}"
+            raise FlowInputError(
+                f"Invalid input for flow {self.name!r}: {error}"
             ) from error
         for name, value in bound.arguments.items():
             if name == "self":
@@ -381,41 +381,41 @@ class Trigger:
                 name, self.signature.parameters[name].annotation
             )
             if not _matches_type(value, annotation):
-                raise TriggerInputError(
-                    f"Invalid input {name!r} for trigger {self.name!r}: expected "
+                raise FlowInputError(
+                    f"Invalid input {name!r} for flow {self.name!r}: expected "
                     f"{_type_name(annotation)}, got {type(value).__name__}."
                 )
 
 
 @overload
-def trigger(function: Callable[..., object]) -> Trigger: ...
+def flow(function: Callable[..., object]) -> Flow: ...
 
 
 @overload
-def trigger(
+def flow(
     *,
     from_states: object | Iterable[object] | None = None,
     guards: Iterable[Guard | str] = (),
-) -> Callable[[Callable[..., object]], Trigger]:
-    """Declare a publicly dispatchable lifecycle trigger."""
+) -> Callable[[Callable[..., object]], Flow]:
+    """Declare a publicly dispatchable lifecycle flow."""
 
 
-def trigger(
+def flow(
     function: Callable[..., object] | None = None,
     *,
     from_states: object | Iterable[object] | None = None,
     guards: Iterable[Guard | str] = (),
-) -> Trigger | Callable[[Callable[..., object]], Trigger]:
-    """Declare a publicly dispatchable lifecycle trigger."""
+) -> Flow | Callable[[Callable[..., object]], Flow]:
+    """Declare a publicly dispatchable lifecycle flow."""
 
-    def decorate(decorated: Callable[..., object]) -> Trigger:
-        return Trigger(decorated, from_states=from_states, guards=guards)
+    def decorate(decorated: Callable[..., object]) -> Flow:
+        return Flow(decorated, from_states=from_states, guards=guards)
 
     return decorate if function is None else decorate(function)
 
 
 def invariant(function: Invariant) -> Invariant:
-    """Mark an entity method as an invariant checked after every trigger."""
+    """Mark an entity method as an invariant checked after every flow."""
     function.__dict__["__fastlifecycle_invariant__"] = True
     return function
 
@@ -436,24 +436,24 @@ async def call_validation(callback: Guard | Invariant, entity: Entity) -> bool:
     return bool(value)
 
 
-async def validate_guards(entity: Entity, trigger_def: Trigger) -> None:
-    for guard in trigger_def.guards:
+async def validate_guards(entity: Entity, flow_def: Flow) -> None:
+    for guard in flow_def.guards:
         callback = getattr(entity, guard) if isinstance(guard, str) else guard
         if not await call_validation(callback, entity):
             raise GuardRejectedError(
-                f"Guard rejected trigger {trigger_def.name!r} for "
+                f"Guard rejected flow {flow_def.name!r} for "
                 f"{type(entity).__name__} {entity.entity_id!r}."
             )
 
 
-async def validate_invariants(entity: Entity, trigger_def: Trigger) -> None:
+async def validate_invariants(entity: Entity, flow_def: Flow) -> None:
     for base in type(entity).__mro__:
         for callback in vars(base).values():
             if getattr(callback, "__fastlifecycle_invariant__", False):
                 bound = callback.__get__(entity, type(entity))
                 if not await call_validation(bound, entity):
                     raise InvariantError(
-                        f"Invariant {callback.__name__!r} failed after trigger "
-                        f"{trigger_def.name!r} for {type(entity).__name__} "
+                        f"Invariant {callback.__name__!r} failed after flow "
+                        f"{flow_def.name!r} for {type(entity).__name__} "
                         f"{entity.entity_id!r}."
                     )

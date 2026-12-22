@@ -9,7 +9,7 @@ import sys
 import time
 from pathlib import Path
 
-from fastlifecycle import Entity, FastLifecycle, job, stay, trigger
+from fastlifecycle import Entity, FastLifecycle, flow, job, stay
 from fastlifecycle.persistence.sqlite import SQLiteStorage
 
 
@@ -21,7 +21,7 @@ def notify(order: str) -> None:
 class Order(Entity):
     state: str = "new"
 
-    @trigger
+    @flow
     def receive(self) -> object:
         return stay(outcome="received", jobs=(notify.enqueue("one"),))
 
