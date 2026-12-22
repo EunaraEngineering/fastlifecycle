@@ -86,6 +86,11 @@ class FastLifecycle:
                 actual=current_version,
             )
         source_state = deepcopy(entity.__dict__["state"])
+        if any(not isinstance(source, type(source_state)) for source in flow.sources):
+            raise FlowInputError(
+                f"Flow {flow.name!r} for {type_name} must declare source states "
+                f"from {type(source_state).__name__}."
+            )
         if flow.sources and source_state not in flow.sources:
             raise InvalidStateError(
                 entity_type=type_name,

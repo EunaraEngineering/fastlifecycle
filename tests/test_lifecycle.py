@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 from collections.abc import Awaitable
-from enum import Enum
 from pathlib import Path
 from typing import TypeVar
 
@@ -31,9 +30,12 @@ from fastlifecycle import (
     stay,
     transition_to,
 )
+from fastlifecycle import (
+    State as LifecycleState,
+)
 
 
-class State(str, Enum):
+class State(LifecycleState):
     DRAFT = "draft"
     APPROVED = "approved"
     CANCELLED = "cancelled"
@@ -428,22 +430,55 @@ def test_state_changes_in_guards_and_invariants_are_rejected(
     assert lifecycle.history(BadInvariant, "one") == []
 
 
-def test_in_place_state_mutation_does_not_commit(lifecycle: FastLifecycle) -> None:
-    default_state: list[str] = []
+def test_entity_requires_framework_state_enum() -> None:
+    class Invalid(Entity):
+        state: str = "new"
 
-    class MutableState(Entity):
-        state: list[str] = default_state
+    with pytest.raises(TypeError, match="must be annotated with a State enum"):
+        Invalid()
 
-        @flow
+    class BaseState(Entity):
+        state: LifecycleState = State.DRAFT
+
+    with pytest.raises(TypeError, match="must be annotated with a State enum"):
+        BaseState()
+
+
+def test_flow_sources_must_belong_to_entity_state_enum(
+    lifecycle: FastLifecycle,
+) -> None:
+    class OtherState(LifecycleState):
+        DRAFT = "draft"
+
+    class InvalidSource(Entity):
+        state: State = State.DRAFT
+
+        @flow(from_states=[OtherState.DRAFT])
         def receive(self) -> object:
-            self.state.append("changed")
             return stay(outcome="ok")
 
-    with pytest.raises(InvalidFlowDecisionError, match="modified state directly"):
-        run(lifecycle.dispatch(MutableState.receive, entity_id="one"))
-    assert lifecycle.get(MutableState, "one") is None
-    assert lifecycle.history(MutableState, "one") == []
-    assert default_state == []
+    with pytest.raises(FlowInputError, match="source states from State"):
+        run(lifecycle.dispatch(InvalidSource.receive, entity_id="one"))
+    assert lifecycle.get(InvalidSource, "one") is None
+    assert lifecycle.history(InvalidSource, "one") == []
+
+
+def test_state_enum_survives_sqlite_reload(tmp_path: Path) -> None:
+    path = tmp_path / "state.db"
+    storage = SQLiteStorage(path)
+    storage.migrate()
+    run(FastLifecycle(storage).dispatch(Invoice.cancel, entity_id="one", reason="test"))
+
+    restored = FastLifecycle(SQLiteStorage(path)).get(Invoice, "one")
+    assert restored is not None
+    entity, version = restored
+    assert entity.state is State.CANCELLED
+    assert version == 1
+    with sqlite3.connect(path) as connection:
+        assert connection.execute(
+            "SELECT state_json FROM fastlifecycle_entities WHERE entity_id = ?",
+            ("one",),
+        ).fetchone() == ('"cancelled"',)
 
 
 def test_nested_flow_call_cannot_bypass_dispatch(lifecycle: FastLifecycle) -> None:

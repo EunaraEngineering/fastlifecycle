@@ -7,13 +7,17 @@ from typing import TypedDict
 
 import pytest
 
-from fastlifecycle import Entity, FastLifecycle, SchemaNotReadyError, flow, stay
+from fastlifecycle import Entity, FastLifecycle, SchemaNotReadyError, State, flow, stay
 from fastlifecycle.domain.entity import Job
 from fastlifecycle.persistence.sqlite import SQLiteStorage
 
 
+class OrderState(State):
+    NEW = "new"
+
+
 class Order(Entity):
-    state: str = "new"
+    state: OrderState = OrderState.NEW
 
     @flow
     def receive(self) -> object:

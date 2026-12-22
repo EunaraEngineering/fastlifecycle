@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from fastlifecycle import Entity, FastLifecycle, flow, stay
+from fastlifecycle import Entity, FastLifecycle, State, flow, stay
 from fastlifecycle.application.models import ClaimedJob
 from fastlifecycle.domain.entity import Job
 from fastlifecycle.execution.jobs import (
@@ -17,8 +17,12 @@ from fastlifecycle.execution.jobs import (
 from fastlifecycle.persistence.sqlite import SQLiteStorage
 
 
+class OrderState(State):
+    NEW = "new"
+
+
 class Order(Entity):
-    state: str = "new"
+    state: OrderState = OrderState.NEW
 
     @flow
     def receive(self) -> object:
