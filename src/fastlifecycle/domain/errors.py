@@ -37,8 +37,12 @@ class InvalidStateError(FlowError):
         )
 
 
-class GuardRejectedError(FlowError):
-    """A flow guard returned false."""
+class EntityNotFoundError(FlowError):
+    """An existing entity was required but not found."""
+
+
+class EntityAlreadyExistsError(FlowError):
+    """A creation flow was attempted for an existing entity."""
 
 
 class InvariantError(FlowError):

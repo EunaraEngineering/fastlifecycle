@@ -24,7 +24,7 @@ class OrderState(State):
 class Order(Entity):
     state: OrderState = OrderState.NEW
 
-    @flow
+    @flow(is_creation=True)
     def receive(self) -> object:
         return stay(outcome="ok", jobs=(Job("notify", "1", {}),))
 
@@ -32,7 +32,11 @@ class Order(Entity):
 def setup_job(path: Path) -> SQLiteStorage:
     storage = SQLiteStorage(path)
     storage.migrate()
-    asyncio.run(FastLifecycle(storage).dispatch(Order.receive, entity_id="one"))
+    asyncio.run(
+        FastLifecycle(storage).dispatch(
+            Order.receive, entity_id="one", idempotency_key="test-test_job_attempts-35"
+        )
+    )
     return storage
 
 

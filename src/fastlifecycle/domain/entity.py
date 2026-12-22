@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import inspect
 import types
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum
@@ -25,13 +25,11 @@ from typing import (
 from .errors import (
     DirectJobExecutionError,
     FlowInputError,
-    GuardRejectedError,
     InvalidFlowDecisionError,
     InvariantError,
 )
 from .serialization import decode_json, encode_json
 
-Guard = Callable[..., bool | Awaitable[bool]]
 Invariant = Callable[..., bool | Awaitable[bool]]
 EntityType = TypeVar("EntityType", bound="Entity")
 JobParams = ParamSpec("JobParams")
@@ -328,20 +326,15 @@ class Flow:
         self,
         function: Callable[..., object],
         *,
-        from_states: object | Iterable[object] | None = None,
-        guards: Iterable[Guard | str] = (),
+        from_states: Sequence[State] | None = None,
+        is_creation: bool = False,
     ) -> None:
+        if is_creation and from_states:
+            raise ValueError("A creation flow cannot specify from_states.")
         self._function = function
         self.name = function.__name__
-        self.sources = (
-            ()
-            if from_states is None
-            else tuple(from_states)
-            if isinstance(from_states, Iterable)
-            and not isinstance(from_states, (str, bytes, Enum))
-            else (from_states,)
-        )
-        self.guards = tuple(guards)
+        self.sources = tuple(from_states or ())
+        self.is_creation = is_creation
         self.owner: type[Entity] | None = None
         self.signature = inspect.signature(function)
         self.input_hints = get_type_hints(function)
@@ -367,7 +360,7 @@ class Flow:
             f"Cannot call flow {self.name!r} directly on "
             f"{type(instance).__name__} {instance.entity_id!r}; use "
             f"lifecycle.dispatch({type(instance).__name__}.{self.name}, "
-            "entity_id=..., ...)."
+            "entity_id=..., idempotency_key=..., ...)."
         )
 
     def __set__(self, instance: Entity, value: object) -> None:
@@ -407,8 +400,8 @@ def flow(function: Callable[..., object]) -> Flow: ...
 @overload
 def flow(
     *,
-    from_states: object | Iterable[object] | None = None,
-    guards: Iterable[Guard | str] = (),
+    from_states: Sequence[State] | None = None,
+    is_creation: bool = False,
 ) -> Callable[[Callable[..., object]], Flow]:
     """Declare a publicly dispatchable lifecycle flow."""
 
@@ -416,13 +409,13 @@ def flow(
 def flow(
     function: Callable[..., object] | None = None,
     *,
-    from_states: object | Iterable[object] | None = None,
-    guards: Iterable[Guard | str] = (),
+    from_states: Sequence[State] | None = None,
+    is_creation: bool = False,
 ) -> Flow | Callable[[Callable[..., object]], Flow]:
     """Declare a publicly dispatchable lifecycle flow."""
 
     def decorate(decorated: Callable[..., object]) -> Flow:
-        return Flow(decorated, from_states=from_states, guards=guards)
+        return Flow(decorated, from_states=from_states, is_creation=is_creation)
 
     return decorate if function is None else decorate(function)
 
@@ -433,8 +426,8 @@ def invariant(function: Invariant) -> Invariant:
     return function
 
 
-async def call_validation(callback: Guard | Invariant, entity: Entity) -> bool:
-    """Invoke a guard or invariant whether it expects ``self`` or no argument."""
+async def call_validation(callback: Invariant, entity: Entity) -> bool:
+    """Invoke an invariant whether it expects ``self`` or no argument."""
     signature = inspect.signature(callback)
     required = [
         parameter
@@ -447,16 +440,6 @@ async def call_validation(callback: Guard | Invariant, entity: Entity) -> bool:
     if inspect.isawaitable(value):
         value = await value
     return bool(value)
-
-
-async def validate_guards(entity: Entity, flow_def: Flow) -> None:
-    for guard in flow_def.guards:
-        callback = getattr(entity, guard) if isinstance(guard, str) else guard
-        if not await call_validation(callback, entity):
-            raise GuardRejectedError(
-                f"Guard rejected flow {flow_def.name!r} for "
-                f"{type(entity).__name__} {entity.entity_id!r}."
-            )
 
 
 async def validate_invariants(entity: Entity, flow_def: Flow) -> None:

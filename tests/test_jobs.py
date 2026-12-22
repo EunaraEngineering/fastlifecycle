@@ -35,7 +35,7 @@ async def notify_order(order: str, *, urgent: bool = False) -> str:
 class DecoratedOrder(Entity):
     state: OrderState = OrderState.NEW
 
-    @flow
+    @flow(is_creation=True)
     def receive(self, order: str) -> object:
         return stay(
             outcome="received", jobs=(notify_order.enqueue(order, urgent=True),)
@@ -64,11 +64,11 @@ def list_job(values: list[int]) -> int:
 class PayloadOrder(Entity):
     state: OrderState = OrderState.NEW
 
-    @flow
+    @flow(is_creation=True)
     def tuple_payload(self) -> object:
         return stay(outcome="accepted", jobs=(tuple_job.enqueue((1, 2)),))
 
-    @flow
+    @flow(is_creation=True)
     def list_payload(self) -> object:
         return stay(outcome="accepted", jobs=(list_job.enqueue([1, 2]),))
 
@@ -76,7 +76,7 @@ class PayloadOrder(Entity):
 class Order(Entity):
     state: OrderState = OrderState.NEW
 
-    @flow
+    @flow(is_creation=True)
     def receive(self) -> object:
         return stay(outcome="received", jobs=(Job("notify", "1", {"order": "one"}),))
 
@@ -110,7 +110,11 @@ def test_failure_and_expired_lease_are_retried(tmp_path: Path) -> None:
     path = tmp_path / "jobs.db"
     storage = SQLiteStorage(path)
     storage.migrate()
-    asyncio.run(FastLifecycle(storage).dispatch(Order.receive, entity_id="one"))
+    asyncio.run(
+        FastLifecycle(storage).dispatch(
+            Order.receive, entity_id="one", idempotency_key="test-test_jobs-113"
+        )
+    )
 
     def fail(order: str) -> str:
         raise RuntimeError("unavailable")
@@ -142,7 +146,11 @@ def test_failure_and_expired_lease_are_retried(tmp_path: Path) -> None:
 def test_competing_runners_claim_only_once(tmp_path: Path) -> None:
     storage = SQLiteStorage(tmp_path / "jobs.db")
     storage.migrate()
-    asyncio.run(FastLifecycle(storage).dispatch(Order.receive, entity_id="one"))
+    asyncio.run(
+        FastLifecycle(storage).dispatch(
+            Order.receive, entity_id="one", idempotency_key="test-test_jobs-145"
+        )
+    )
 
     async def exercise() -> None:
         started = asyncio.Event()
@@ -167,7 +175,7 @@ def test_invalid_job_payload_does_not_commit(tmp_path: Path) -> None:
     class Invalid(Entity):
         state: OrderState = OrderState.NEW
 
-        @flow
+        @flow(is_creation=True)
         def receive(self) -> object:
             return stay(outcome="ok", jobs=(Job("bad", "1", {"x": object()}),))
 
@@ -175,7 +183,11 @@ def test_invalid_job_payload_does_not_commit(tmp_path: Path) -> None:
     storage.migrate()
     lifecycle = FastLifecycle(storage)
     with pytest.raises(TypeError, match="JSON-compatible"):
-        asyncio.run(lifecycle.dispatch(Invalid.receive, entity_id="one"))
+        asyncio.run(
+            lifecycle.dispatch(
+                Invalid.receive, entity_id="one", idempotency_key="test-test_jobs-178"
+            )
+        )
     assert lifecycle.get(Invalid, "one") is None
     assert lifecycle.history(Invalid, "one") == []
 
@@ -216,7 +228,11 @@ def test_expired_attempt_cannot_settle_reclaimed_job(tmp_path: Path) -> None:
     path = tmp_path / "jobs.db"
     storage = SQLiteStorage(path)
     storage.migrate()
-    asyncio.run(FastLifecycle(storage).dispatch(Order.receive, entity_id="one"))
+    asyncio.run(
+        FastLifecycle(storage).dispatch(
+            Order.receive, entity_id="one", idempotency_key="test-test_jobs-219"
+        )
+    )
     old = storage.claim_job(lease_seconds=60)
     assert old is not None
     assert storage.start_attempt(old)
@@ -242,7 +258,11 @@ def test_start_rejects_missing_and_incompatible_contracts(tmp_path: Path) -> Non
     path = tmp_path / "jobs.db"
     storage = SQLiteStorage(path)
     storage.migrate()
-    asyncio.run(FastLifecycle(storage).dispatch(Order.receive, entity_id="one"))
+    asyncio.run(
+        FastLifecycle(storage).dispatch(
+            Order.receive, entity_id="one", idempotency_key="test-test_jobs-245"
+        )
+    )
     with pytest.raises(JobContractError, match="handler is not registered"):
         LocalJobRunner(storage, {}).start()
     with pytest.raises(JobContractError, match="signature"):
@@ -265,7 +285,11 @@ def test_job_added_after_start_is_validated_and_released(tmp_path: Path) -> None
     storage.migrate()
     runner = LocalJobRunner(storage, {})
     runner.start()
-    asyncio.run(FastLifecycle(storage).dispatch(Order.receive, entity_id="one"))
+    asyncio.run(
+        FastLifecycle(storage).dispatch(
+            Order.receive, entity_id="one", idempotency_key="test-test_jobs-268"
+        )
+    )
     with pytest.raises(JobContractError, match="handler is not registered"):
         asyncio.run(runner.run_one())
     with sqlite3.connect(path) as connection:
@@ -330,7 +354,10 @@ def test_decorated_contract_check_after_start(tmp_path: Path) -> None:
     runner.start()
     asyncio.run(
         FastLifecycle(storage).dispatch(
-            DecoratedOrder.receive, entity_id="one", order="one"
+            DecoratedOrder.receive,
+            entity_id="one",
+            order="one",
+            idempotency_key="test-test_jobs-332",
         )
     )
     with pytest.raises(JobContractError, match="invalid type"):
@@ -359,7 +386,7 @@ def test_decorated_versions_and_default_identity(tmp_path: Path) -> None:
     class VersionedOrder(Entity):
         state: OrderState = OrderState.NEW
 
-        @flow
+        @flow(is_creation=True)
         def receive(self) -> object:
             return stay(
                 outcome="received",
@@ -367,7 +394,11 @@ def test_decorated_versions_and_default_identity(tmp_path: Path) -> None:
             )
 
     asyncio.run(
-        FastLifecycle(storage).dispatch(VersionedOrder.receive, entity_id="one")
+        FastLifecycle(storage).dispatch(
+            VersionedOrder.receive,
+            entity_id="one",
+            idempotency_key="test-test_jobs-370",
+        )
     )
     runner = LocalJobRunner(storage, jobs=[notify_order, notify_v2])
     assert asyncio.run(runner.run_one())
@@ -404,13 +435,17 @@ def test_jobs_cannot_be_called_directly_but_can_be_enqueued_outside_flow(
     class Example(Entity):
         state: OrderState = OrderState.NEW
 
-        @flow
+        @flow(is_creation=True)
         def receive(self) -> object:
             return stay(outcome="ok", jobs=(pending_sync, pending_async))
 
     storage = SQLiteStorage(tmp_path / "jobs.db")
     storage.migrate()
-    asyncio.run(FastLifecycle(storage).dispatch(Example.receive, entity_id="one"))
+    asyncio.run(
+        FastLifecycle(storage).dispatch(
+            Example.receive, entity_id="one", idempotency_key="test-test_jobs-413"
+        )
+    )
     runner = LocalJobRunner(storage, jobs=[sync_job, async_job])
     assert asyncio.run(runner.run_one())
     assert asyncio.run(runner.run_one())
@@ -422,7 +457,10 @@ def test_decorated_missing_handler_is_detected_at_restart(tmp_path: Path) -> Non
     storage.migrate()
     asyncio.run(
         FastLifecycle(storage).dispatch(
-            DecoratedOrder.receive, entity_id="one", order="one"
+            DecoratedOrder.receive,
+            entity_id="one",
+            order="one",
+            idempotency_key="test-test_jobs-424",
         )
     )
     with pytest.raises(JobContractError, match="handler is not registered"):
