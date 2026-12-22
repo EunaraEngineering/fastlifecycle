@@ -13,6 +13,30 @@ from .models import ClaimedJob, HistoryRecord, PendingJob, StoredCommand, Stored
 class Storage(Protocol):
     """Operations needed by the local lifecycle application service."""
 
+    def enqueue_flow(
+        self,
+        *,
+        entity_type: str,
+        entity_id: str,
+        flow: str,
+        idempotency_key: str,
+        inputs: dict[str, Any],
+        owner: str,
+    ) -> tuple[int, bool]: ...
+
+    def claim_flow(self, *, command_id: int, owner: str) -> bool: ...
+
+    def flow_status(self, command_id: int) -> tuple[str, str | None]: ...
+
+    def settle_flow(
+        self,
+        *,
+        command_id: int,
+        owner: str,
+        status: str,
+        error: str | None = None,
+    ) -> None: ...
+
     def check_compatible(self) -> None:
         """Verify the framework schema is ready without changing it."""
 

@@ -420,6 +420,43 @@ returns the original result with `duplicate=True`; reusing the key for another
 flow or inputs is rejected. A conflicting entity version raises
 `ConcurrentFlowError`.
 
+`dispatch` records a command in a SQLite queue before running its handler.
+Commands for the same entity type and ID are claimed in database insertion
+order; callers for different entities may run concurrently. An identical
+idempotency key joins its existing command. Queue records, including failed
+commands and repeated submissions, are queryable in `fastlifecycle_flow_queue`
+and `fastlifecycle_flow_invocations`; `storage.flows_for_entity(...)` provides
+queue records by fully qualified entity type and ID. Validation rejected before
+enqueue and conflicting keys are not recorded as submissions.
+Queue records include the submitter hostname, process ID and owner token for
+investigation. Process IDs can be reused and these fields alone do not prove
+that an executor has stopped.
+
+The dispatching task executes its own command; there is no autonomous worker.
+If the task or process disappears before completion, its pending or running
+record blocks later commands for that entity. An exception or cancellation
+after the handler starts is recorded as `uncertain`, because external effects
+may have occurred. A failure before handler execution is recorded as `failed`
+and does not block the queue. Failed and uncertain commands retain their
+idempotency keys. Awaiting `dispatch` waits for the command; calling the async
+function without awaiting or scheduling it does not enqueue work.
+
+After confirming that the original executor has stopped and reconciling all
+possible external effects, an operator may call
+`storage.resolve_interrupted_flow(command_id=..., actor=..., reason=...)`.
+This records the resolution in `fastlifecycle_flow_resolutions`, marks the
+command completed if its result was committed, otherwise failed, and permits
+later work. The method cannot verify that the executor stopped or that effects
+were reconciled; resolving too early can cause overlapping effects. No timeout
+or automatic retry clears a blocked command. Inputs, errors, actor names and
+resolution reasons may contain sensitive information.
+
+The queue does not intercept arbitrary external work or guarantee that a
+provider operation has completed when a handler returns. External effects
+require application-level idempotency and reconciliation. A process crash
+after the entity commit but before queue settlement can leave a completed
+command blocked until manual resolution.
+
 All records are regular `fastlifecycle_*` SQLite tables, so they remain
 queryable with ordinary SQL. SQLite is intended for a single local application
 profile in this MVP; this release makes no production multi-process, delivery,
@@ -429,6 +466,10 @@ exactly-once, or durable external-effect claim.
 
 - **Entity-first.** Business entities, their state, and their history are the
   primary model.
+- **Consistency before availability.** The local per-entity queue leaves an
+  affected entity blocked when execution is uncertain. It does not detect or
+  control arbitrary external effects, and manual resolution requires the
+  operator to verify that the old executor stopped and reconcile those effects.
 - **Database-native.** State remains visible and operable in ordinary SQLite
   tables in the current release.
 - **Explicit boundaries.** Successful local state changes are atomic in
@@ -483,12 +524,16 @@ The package publishes its typing metadata through `py.typed`.
 
 ## Roadmap
 
-1. Add PostgreSQL only after proving the same entity-centric transactional
+1. Extend the SQLite per-entity queue with supervised execution and recovery.
+   Research registering external-effect intent and outcome, provider
+   idempotency, and reconciliation; see the
+   [implementation roadmap](docs/implementation-roadmap.md).
+2. Add PostgreSQL only after proving the same entity-centric transactional
    model against a real backend.
-2. Prototype durable job delivery, retries, and recovery without making
+3. Prototype durable job delivery, retries, and recovery without making
    external-effect guarantees prematurely.
-3. Add entity-centric inspection and telemetry.
-4. Stabilize extension points only after repeated validated use cases.
+4. Add entity-centric inspection and telemetry.
+5. Stabilize extension points only after repeated validated use cases.
 
 ## License
 

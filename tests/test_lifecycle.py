@@ -591,10 +591,10 @@ def test_nested_flow_call_cannot_bypass_dispatch(lifecycle: FastLifecycle) -> No
     assert calls == []
     assert lifecycle.get(Nested, "one") is None
     result = run(
-        lifecycle.dispatch(Nested.inner, entity_id="one", idempotency_key="key")
+        lifecycle.dispatch(Nested.inner, entity_id="two", idempotency_key="key")
     )
     duplicate = run(
-        lifecycle.dispatch(Nested.inner, entity_id="one", idempotency_key="key")
+        lifecycle.dispatch(Nested.inner, entity_id="two", idempotency_key="key")
     )
     assert result.version == 1
     assert duplicate.duplicate

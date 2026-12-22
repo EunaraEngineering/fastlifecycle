@@ -494,7 +494,7 @@ def test_enqueue_rejects_payload_incompatible_after_json_roundtrip(
     assert not asyncio.run(LocalJobRunner(storage, jobs=[tuple_job]).run_one())
     result = asyncio.run(
         lifecycle.dispatch(
-            PayloadOrder.list_payload, entity_id="one", idempotency_key="key"
+            PayloadOrder.list_payload, entity_id="two", idempotency_key="key"
         )
     )
     assert not result.duplicate

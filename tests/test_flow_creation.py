@@ -1,13 +1,13 @@
 """Entity creation, state filters, and concurrent dispatch behavior."""
 
 import asyncio
+import sqlite3
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 
 from fastlifecycle import (
-    ConcurrentFlowError,
     Entity,
     EntityAlreadyExistsError,
     EntityNotFoundError,
@@ -131,7 +131,8 @@ def test_competing_creation_commands(tmp_path: Path, same_key: bool) -> None:
     lifecycle = FastLifecycle(storage)
 
     async def scenario() -> None:
-        both_started = asyncio.Event()
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
         calls = 0
 
         class RacingItem(Entity):
@@ -141,21 +142,26 @@ def test_competing_creation_commands(tmp_path: Path, same_key: bool) -> None:
             async def create(self) -> object:
                 nonlocal calls
                 calls += 1
-                if calls == 2:
-                    both_started.set()
-                await both_started.wait()
+                first_started.set()
+                await release_first.wait()
                 return stay(outcome="created")
 
-        results = await asyncio.gather(
-            lifecycle.dispatch(RacingItem.create, entity_id="one", idempotency_key="a"),
+        first = asyncio.create_task(
+            lifecycle.dispatch(RacingItem.create, entity_id="one", idempotency_key="a")
+        )
+        await first_started.wait()
+        second = asyncio.create_task(
             lifecycle.dispatch(
                 RacingItem.create,
                 entity_id="one",
                 idempotency_key="a" if same_key else "b",
-            ),
-            return_exceptions=True,
+            )
         )
-        assert calls == 2
+        await asyncio.sleep(0.1)
+        assert calls == 1
+        release_first.set()
+        results = await asyncio.gather(first, second, return_exceptions=True)
+        assert calls == 1
         assert len(lifecycle.history(RacingItem, "one")) == 1
         if same_key:
             assert all(not isinstance(result, BaseException) for result in results)
@@ -169,7 +175,8 @@ def test_competing_creation_commands(tmp_path: Path, same_key: bool) -> None:
             )
         else:
             assert (
-                sum(isinstance(result, ConcurrentFlowError) for result in results) == 1
+                sum(isinstance(result, EntityAlreadyExistsError) for result in results)
+                == 1
             )
 
     asyncio.run(scenario())
@@ -207,6 +214,10 @@ def test_duplicate_committed_between_lookup_and_load(tmp_path: Path) -> None:
             Item.create, entity_id="one", idempotency_key="key", name="book"
         )
     )
+    # Simulate a command committed before queue records were introduced.
+    with sqlite3.connect(storage.path) as connection:
+        connection.execute("DELETE FROM fastlifecycle_flow_invocations")
+        connection.execute("DELETE FROM fastlifecycle_flow_queue")
     storage.skip = True
     result = asyncio.run(
         lifecycle.dispatch(
