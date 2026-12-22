@@ -22,12 +22,22 @@ documentation, and progressive adoption in existing Python applications.
 ## Project status
 
 FastLifecycle 0.1.0 provides the SQLite/local MVP: typed entities,
-public triggers with resolved outcomes, guards and invariants, explicit SQLite schema
+public flows with resolved outcomes, guards and invariants, explicit SQLite schema
 migrations, optimistic versions, append-only transition history, and command
 idempotency. An experimental standalone SQLite process scheduler and a separate
-trigger-derived job prototype are available; PostgreSQL, production workers,
+flow-derived job prototype are available; PostgreSQL, production workers,
 outbox delivery, and guaranteed recovery of external effects are not part of
 this release.
+
+### API terminology change
+
+Lifecycle methods are declared with `@flow`. This replaces `@trigger` and is a
+breaking API change: use `Flow`, `FlowDecision`, `FlowError`, `FlowInputError`,
+`InvalidFlowDecisionError`, and `ConcurrentFlowError` in place of their former
+`Trigger`-named equivalents. Dispatch results and history expose `.flow` instead
+of `.trigger`. Existing SQLite `trigger_name` columns retain their names and data;
+no schema migration is required for this rename. External event sources such as
+HTTP requests or Kafka messages are not implemented by this change.
 
 ## Why FastLifecycle?
 
@@ -49,7 +59,7 @@ pending ──confirm_payment──▶ paid ──begin_fulfillment──▶ ful
 
 The entity lifecycle can contain cycles. Job dependency graphs are a separate
 concern. The standalone scheduler described below is independent of entities;
-the experimental trigger-derived runner does not model job dependencies.
+the experimental flow-derived runner does not model job dependencies.
 
 ## Quickstart
 
@@ -67,7 +77,7 @@ from fastlifecycle import (
     LocalExecution,
     stay,
     transition_to,
-    trigger,
+    flow,
 )
 from fastlifecycle.persistence.sqlite import SQLiteStorage
 
@@ -84,7 +94,7 @@ class Order(Entity):
     state: OrderState = OrderState.PENDING
     payment_id: str | None = None
 
-    @trigger(from_states=[OrderState.PENDING])
+    @flow(from_states=[OrderState.PENDING])
     async def receive_payment_message(self, approved: bool, payment_id: str):
         if approved:
             self.payment_id = payment_id
@@ -110,14 +120,14 @@ result = await lifecycle.dispatch(
 )
 ```
 
-`result` includes the committed entity version, trigger outcome, resolved state
+`result` includes the committed entity version, flow outcome, resolved state
 change, and handler result.
 `lifecycle.get(Order, "order-123")` returns the latest entity and its version;
 `lifecycle.history(Order, "order-123")` returns append-only committed records.
 
-The local executor awaits the trigger handler, then persists the successful
+The local executor awaits the flow handler, then persists the successful
 state change in a short SQLite transaction. External effects inside a
-trigger are therefore not part of that transaction and must be designed for
+flow are therefore not part of that transaction and must be designed for
 retries by the application. The MVP provides no durable background execution.
 
 ### Standalone process scheduler
@@ -206,11 +216,11 @@ atomically with entity transitions. Do not put secrets in payloads or errors.
 
 ### Experimental derived jobs
 
-Use `@job` to define a handler and refer to it directly from a trigger. Jobs
+Use `@job` to define a handler and refer to it directly from a flow. Jobs
 and the runner remain experimental:
 
 ```python
-from fastlifecycle import Entity, job, stay, trigger
+from fastlifecycle import Entity, job, stay, flow
 from fastlifecycle.execution.jobs import LocalJobRunner
 
 
@@ -222,7 +232,7 @@ async def notify_customer(order_id: str) -> None:
 class Order(Entity):
     state: str = "pending"
 
-    @trigger
+    @flow
     def confirm(self, order_id: str):
         return stay(outcome="confirmed", jobs=(notify_customer.enqueue(order_id),))
 
@@ -232,20 +242,20 @@ runner.start()
 ```
 
 `enqueue` describes work without calling the handler. SQLite commits jobs with
-the entity and history when the trigger is dispatched. Arguments must be
+the entity and history when the flow is dispatched. Arguments must be
 JSON-compatible; signature and supported annotations are validated. Handlers
 may be synchronous or async, but cannot use positional-only parameters or
 `*args`. Register individual functions, not classes or bound instance methods.
 Calling a decorated job directly now raises `DirectJobExecutionError` instead
 of executing its handler; register it with a runner to execute pending work.
-`enqueue()` is also available outside triggers and has no persistence or
+`enqueue()` is also available outside flows and has no persistence or
 execution effect on its own. This changes the earlier experimental behavior
 that allowed direct calls. The legacy handler mapping accepts ordinary functions,
 which remain callable wherever the application holds a reference to them.
 This is an API safeguard, not a security boundary against access to Python
 internals or direct database writes.
 `enqueue` checks the JSON round trip against the handler's supported type
-annotations before the trigger commits. For example, a tuple serializes as a
+annotations before the flow commits. For example, a tuple serializes as a
 list and an enum as its value, so handlers expecting those original Python
 types must instead accept their JSON representation. This does not validate
 semantic compatibility or annotations outside the supported runtime checks.
@@ -320,21 +330,21 @@ Integration tests exercise competing local processes and recovery after a worker
 process exits following an external effect; they demonstrate that effect can be
 repeated and do not establish production delivery guarantees.
 
-### Triggers, decisions, guards, and invariants
+### Flows, decisions, guards, and invariants
 
-Triggers are the public, registrable lifecycle contracts. A trigger may be
+Flows are the public, registrable lifecycle contracts. A flow may be
 accepted from declared `from_states`, but its handler decides the outcome with
 `transition_to(target, outcome=...)` or `stay(outcome=...)`. A `stay` decision
-is persisted and versioned like any other accepted trigger. Directly assigning
-to or deleting `state` on an initialized entity is rejected. Call triggers via
-`lifecycle.dispatch(Order.trigger_name, entity_id=...)`; direct calls on an
+is persisted and versioned like any other accepted flow. Directly assigning
+to or deleting `state` on an initialized entity is rejected. Call flows via
+`lifecycle.dispatch(Order.flow_name, entity_id=...)`; direct calls on an
 entity instance are rejected before the handler executes. The dispatcher also
 checks that guards, handlers, and invariants do not modify state directly,
 including in-place changes, before committing the resolved decision.
 
 These checks protect the supported Python API against accidental bypasses; they
 are not a security boundary against code that deliberately uses private Python
-internals or writes directly to the database. Direct invocation of a trigger on
+internals or writes directly to the database. Direct invocation of a flow on
 an entity and direct state assignment on an initialized entity, previously
 possible in memory, now raise exceptions; use `dispatch` and `transition_to`.
 
@@ -368,10 +378,10 @@ credentials if a connection-like setting must be reported.
 For one successful command, FastLifecycle atomically records the entity
 snapshot and version, the append-only history record, and—when supplied—the
 idempotency command/result in one SQLite transaction. A key is scoped to an
-entity type and entity ID. Repeating the same trigger with identical inputs
+entity type and entity ID. Repeating the same flow with identical inputs
 returns the original result with `duplicate=True`; reusing the key for another
-trigger or inputs is rejected. A conflicting entity version raises
-`ConcurrentTriggerError`.
+flow or inputs is rejected. A conflicting entity version raises
+`ConcurrentFlowError`.
 
 All records are regular `fastlifecycle_*` SQLite tables, so they remain
 queryable with ordinary SQL. SQLite is intended for a single local application
@@ -387,7 +397,7 @@ exactly-once, or durable external-effect claim.
 - **Explicit boundaries.** Successful local state changes are atomic in
   SQLite; durable background delivery and external-effect recovery are not yet
   provided.
-- **Transactional trigger acceptance.** A resolved state change, its audit
+- **Transactional flow acceptance.** A resolved state change, its audit
   record, and its command result are persisted atomically.
 - **DX-first and typed.** Type hints, decorators, validation, documentation,
   and error messages should make the safe path the easy path.
@@ -395,7 +405,7 @@ exactly-once, or durable external-effect claim.
   configuration; workers, storage adapters, telemetry, and advanced controls
   should appear only when needed.
 - **Observable by default.** A user can inspect an entity's state and its
-  committed trigger history, outcomes, inputs, and outputs with SQL or the
+  committed flow history, outcomes, inputs, and outputs with SQL or the
   read API.
 - **Explicit guarantees.** Terms such as exactly-once, at-least-once,
   idempotent, and transactional must always state their scope and limits.

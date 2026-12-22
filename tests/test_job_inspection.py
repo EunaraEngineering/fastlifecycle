@@ -7,7 +7,7 @@ from typing import TypedDict
 
 import pytest
 
-from fastlifecycle import Entity, FastLifecycle, SchemaNotReadyError, stay, trigger
+from fastlifecycle import Entity, FastLifecycle, SchemaNotReadyError, flow, stay
 from fastlifecycle.domain.entity import Job
 from fastlifecycle.persistence.sqlite import SQLiteStorage
 
@@ -15,7 +15,7 @@ from fastlifecycle.persistence.sqlite import SQLiteStorage
 class Order(Entity):
     state: str = "new"
 
-    @trigger
+    @flow
     def receive(self) -> object:
         return stay(outcome="received", jobs=(Job("a", "1", {}), Job("b", "1", {})))
 

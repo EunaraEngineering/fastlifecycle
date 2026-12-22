@@ -1,4 +1,4 @@
-"""End-to-end SQLite coverage for the trigger-driven lifecycle kernel."""
+"""End-to-end SQLite coverage for the flow-driven lifecycle kernel."""
 
 from __future__ import annotations
 
@@ -13,23 +13,23 @@ import pytest
 
 from fastlifecycle import (
     SCHEMA_VERSION,
-    ConcurrentTriggerError,
+    ConcurrentFlowError,
     Entity,
     FastLifecycle,
+    FlowInputError,
     GuardRejectedError,
     IdempotencyConflictError,
+    InvalidFlowDecisionError,
     InvalidStateError,
-    InvalidTriggerDecisionError,
     InvariantError,
     LocalExecution,
     SchemaNotReadyError,
     SQLiteSettings,
     SQLiteStorage,
-    TriggerInputError,
+    flow,
     invariant,
     stay,
     transition_to,
-    trigger,
 )
 
 
@@ -44,7 +44,7 @@ class Invoice(Entity):
     amount: int = 1
     approved_by: str | None = None
 
-    @trigger(from_states=[State.DRAFT], guards=("can_approve",))
+    @flow(from_states=[State.DRAFT], guards=("can_approve",))
     async def receive_payment(self, approved: bool, actor: str) -> object:
         if approved:
             self.approved_by = actor
@@ -55,7 +55,7 @@ class Invoice(Entity):
             )
         return stay(outcome="payment_pending", result={"actor": actor})
 
-    @trigger(from_states=State.DRAFT)
+    @flow(from_states=State.DRAFT)
     def cancel(self, reason: str) -> object:
         return transition_to(State.CANCELLED, outcome="cancelled", result=reason)
 
@@ -70,7 +70,7 @@ class Invoice(Entity):
 class RefreshableInvoice(Entity):
     state: State = State.DRAFT
 
-    @trigger
+    @flow
     def receive_message(self, note: str) -> object:
         return stay(outcome="noted", result=note)
 
@@ -92,7 +92,7 @@ def run(awaitable: Awaitable[Result]) -> Result:
     return asyncio.run(wait())
 
 
-def test_trigger_resolves_and_persists_its_transition(lifecycle: FastLifecycle) -> None:
+def test_flow_resolves_and_persists_its_transition(lifecycle: FastLifecycle) -> None:
     result = run(
         lifecycle.dispatch(
             Invoice.receive_payment,
@@ -102,7 +102,7 @@ def test_trigger_resolves_and_persists_its_transition(lifecycle: FastLifecycle) 
             idempotency_key="message-1",
         )
     )
-    assert result.trigger == "receive_payment"
+    assert result.flow == "receive_payment"
     assert result.outcome == "payment_approved"
     assert result.state_changed is True
     assert result.version == 1
@@ -111,7 +111,7 @@ def test_trigger_resolves_and_persists_its_transition(lifecycle: FastLifecycle) 
     assert (entity.state, entity.approved_by, version) == (State.APPROVED, "ada", 1)
     history = lifecycle.history(Invoice, "invoice-1")
     assert len(history) == 1
-    assert history[0].trigger == "receive_payment"
+    assert history[0].flow == "receive_payment"
     assert history[0].outcome == "payment_approved"
     assert history[0].source_state == "draft"
     assert history[0].target_state == "approved"
@@ -138,7 +138,7 @@ def test_stay_is_an_accepted_audited_outcome(lifecycle: FastLifecycle) -> None:
     assert history[0].target_state == "draft"
 
 
-def test_duplicate_trigger_returns_canonical_result_without_new_history(
+def test_duplicate_flow_returns_canonical_result_without_new_history(
     lifecycle: FastLifecycle,
 ) -> None:
     first = run(
@@ -165,7 +165,7 @@ def test_duplicate_trigger_returns_canonical_result_without_new_history(
     assert len(lifecycle.history(Invoice, "invoice-1")) == 1
 
 
-def test_reused_key_for_different_trigger_input_is_rejected(
+def test_reused_key_for_different_flow_input_is_rejected(
     lifecycle: FastLifecycle,
 ) -> None:
     run(
@@ -189,14 +189,14 @@ def test_reused_key_for_different_trigger_input_is_rejected(
         )
 
 
-def test_rejections_leave_no_accepted_trigger_record(lifecycle: FastLifecycle) -> None:
-    with pytest.raises(TriggerInputError):
+def test_rejections_leave_no_accepted_flow_record(lifecycle: FastLifecycle) -> None:
+    with pytest.raises(FlowInputError):
         run(lifecycle.dispatch(Invoice.cancel, entity_id="invoice-1"))
 
     class Guarded(Entity):
         state: State = State.DRAFT
 
-        @trigger(from_states=State.DRAFT, guards=("allowed",))
+        @flow(from_states=State.DRAFT, guards=("allowed",))
         def receive(self) -> object:
             return stay(outcome="ignored")
 
@@ -212,7 +212,7 @@ def test_state_and_version_conflicts_are_actionable(lifecycle: FastLifecycle) ->
     run(lifecycle.dispatch(Invoice.cancel, entity_id="invoice-1", reason="nope"))
     with pytest.raises(InvalidStateError):
         run(lifecycle.dispatch(Invoice.cancel, entity_id="invoice-1", reason="again"))
-    with pytest.raises(ConcurrentTriggerError):
+    with pytest.raises(ConcurrentFlowError):
         run(
             lifecycle.dispatch(
                 Invoice.cancel,
@@ -229,30 +229,30 @@ def test_invalid_decisions_and_direct_state_mutation_do_not_commit(
     class Broken(Entity):
         state: State = State.DRAFT
 
-        @trigger
+        @flow
         def no_decision(self) -> object:
             return None
 
-        @trigger
+        @flow
         def direct_mutation(self) -> object:
             self.state = State.APPROVED
             return transition_to(State.APPROVED, outcome="invalid")
 
-        @trigger
+        @flow
         def missing_outcome(self) -> object:
             return stay(outcome="")
 
-        @trigger
+        @flow
         def wrong_target(self) -> object:
             return transition_to("approved", outcome="invalid")
 
-    with pytest.raises(InvalidTriggerDecisionError, match="must return"):
+    with pytest.raises(InvalidFlowDecisionError, match="must return"):
         run(lifecycle.dispatch(Broken.no_decision, entity_id="invoice-1"))
-    with pytest.raises(InvalidTriggerDecisionError, match="modified state"):
+    with pytest.raises(InvalidFlowDecisionError, match="modified state"):
         run(lifecycle.dispatch(Broken.direct_mutation, entity_id="invoice-2"))
-    with pytest.raises(InvalidTriggerDecisionError, match="non-empty outcome"):
+    with pytest.raises(InvalidFlowDecisionError, match="non-empty outcome"):
         run(lifecycle.dispatch(Broken.missing_outcome, entity_id="invoice-3"))
-    with pytest.raises(InvalidTriggerDecisionError, match="does not match"):
+    with pytest.raises(InvalidFlowDecisionError, match="does not match"):
         run(lifecycle.dispatch(Broken.wrong_target, entity_id="invoice-4"))
     assert lifecycle.get(Broken, "invoice-1") is None
     assert lifecycle.get(Broken, "invoice-2") is None
@@ -277,7 +277,7 @@ def test_invariant_failure_does_not_commit(tmp_path: Path) -> None:
     class BrokenInvoice(Entity):
         state: State = State.DRAFT
 
-        @trigger
+        @flow
         def receive(self) -> object:
             return transition_to(State.APPROVED, outcome="approved")
 
@@ -296,7 +296,7 @@ def test_invariant_failure_does_not_commit(tmp_path: Path) -> None:
 def test_type_validation_and_entity_construction_errors(
     lifecycle: FastLifecycle,
 ) -> None:
-    with pytest.raises(TriggerInputError, match="approved"):
+    with pytest.raises(FlowInputError, match="approved"):
         run(
             lifecycle.dispatch(
                 Invoice.receive_payment,
@@ -318,7 +318,7 @@ def test_type_validation_and_entity_construction_errors(
         Required(label=1)
 
 
-def test_trigger_without_state_filter_updates_existing_entity(
+def test_flow_without_state_filter_updates_existing_entity(
     lifecycle: FastLifecycle,
 ) -> None:
     first = run(
@@ -332,34 +332,34 @@ def test_trigger_without_state_filter_updates_existing_entity(
         )
     )
     assert (first.version, second.version, second.state_changed) == (1, 2, False)
-    with pytest.raises(TriggerInputError, match=r"lifecycle\.dispatch"):
+    with pytest.raises(FlowInputError, match=r"lifecycle\.dispatch"):
         RefreshableInvoice().receive_message(note="direct")
 
 
-def test_direct_trigger_calls_cannot_execute_handlers(lifecycle: FastLifecycle) -> None:
+def test_direct_flow_calls_cannot_execute_handlers(lifecycle: FastLifecycle) -> None:
     calls: list[str] = []
 
     class Direct(Entity):
         state: State = State.DRAFT
 
-        @trigger
+        @flow
         def sync_handler(self) -> object:
             calls.append("sync")
             return stay(outcome="ok")
 
-        @trigger
+        @flow
         async def async_handler(self) -> object:
             calls.append("async")
             return stay(outcome="ok")
 
     entity = Direct()
-    with pytest.raises(TriggerInputError, match=r"lifecycle\.dispatch"):
+    with pytest.raises(FlowInputError, match=r"lifecycle\.dispatch"):
         entity.sync_handler()
-    with pytest.raises(TriggerInputError, match=r"lifecycle\.dispatch"):
+    with pytest.raises(FlowInputError, match=r"lifecycle\.dispatch"):
         entity.async_handler()
-    with pytest.raises(TriggerInputError, match="replace trigger"):
+    with pytest.raises(FlowInputError, match="replace flow"):
         entity.sync_handler = lambda: None
-    with pytest.raises(TriggerInputError, match="delete trigger"):
+    with pytest.raises(FlowInputError, match="delete flow"):
         delattr(entity, "sync_handler")
     assert calls == []
     assert lifecycle.get(Direct, "one") is None
@@ -373,9 +373,9 @@ def test_state_cannot_be_assigned_or_deleted_on_loaded_entity(
 ) -> None:
     run(lifecycle.dispatch(Invoice.cancel, entity_id="one", reason="cancel"))
     entity, version = lifecycle.get(Invoice, "one") or pytest.fail("missing")
-    with pytest.raises(InvalidTriggerDecisionError, match="modified state directly"):
+    with pytest.raises(InvalidFlowDecisionError, match="modified state directly"):
         entity.state = State.DRAFT
-    with pytest.raises(InvalidTriggerDecisionError, match="Cannot delete state"):
+    with pytest.raises(InvalidFlowDecisionError, match="Cannot delete state"):
         del entity.state
     assert entity.state == State.CANCELLED
     assert version == 1
@@ -394,7 +394,7 @@ def test_state_changes_in_guards_and_invariants_are_rejected(
             self.__dict__["state"] = State.APPROVED
             return True
 
-        @trigger(guards=("change_state",))
+        @flow(guards=("change_state",))
         def receive(self) -> object:
             calls.append("handler")
             return stay(outcome="ok")
@@ -402,7 +402,7 @@ def test_state_changes_in_guards_and_invariants_are_rejected(
     class BadInvariant(Entity):
         state: State = State.DRAFT
 
-        @trigger
+        @flow
         def receive(self) -> object:
             return transition_to(State.APPROVED, outcome="ok")
 
@@ -411,11 +411,11 @@ def test_state_changes_in_guards_and_invariants_are_rejected(
             self.__dict__["state"] = State.CANCELLED
             return True
 
-    with pytest.raises(InvalidTriggerDecisionError, match=r"Guard.*modified state"):
+    with pytest.raises(InvalidFlowDecisionError, match=r"Guard.*modified state"):
         run(
             lifecycle.dispatch(BadGuard.receive, entity_id="one", idempotency_key="key")
         )
-    with pytest.raises(InvalidTriggerDecisionError, match=r"Invariant.*modified state"):
+    with pytest.raises(InvalidFlowDecisionError, match=r"Invariant.*modified state"):
         run(
             lifecycle.dispatch(
                 BadInvariant.receive, entity_id="one", idempotency_key="key"
@@ -434,34 +434,34 @@ def test_in_place_state_mutation_does_not_commit(lifecycle: FastLifecycle) -> No
     class MutableState(Entity):
         state: list[str] = default_state
 
-        @trigger
+        @flow
         def receive(self) -> object:
             self.state.append("changed")
             return stay(outcome="ok")
 
-    with pytest.raises(InvalidTriggerDecisionError, match="modified state directly"):
+    with pytest.raises(InvalidFlowDecisionError, match="modified state directly"):
         run(lifecycle.dispatch(MutableState.receive, entity_id="one"))
     assert lifecycle.get(MutableState, "one") is None
     assert lifecycle.history(MutableState, "one") == []
     assert default_state == []
 
 
-def test_nested_trigger_call_cannot_bypass_dispatch(lifecycle: FastLifecycle) -> None:
+def test_nested_flow_call_cannot_bypass_dispatch(lifecycle: FastLifecycle) -> None:
     calls: list[str] = []
 
     class Nested(Entity):
         state: State = State.DRAFT
 
-        @trigger
+        @flow
         def inner(self) -> object:
             calls.append("inner")
             return transition_to(State.APPROVED, outcome="approved")
 
-        @trigger
+        @flow
         def outer(self) -> object:
             return self.inner()
 
-    with pytest.raises(TriggerInputError, match=r"lifecycle\.dispatch"):
+    with pytest.raises(FlowInputError, match=r"lifecycle\.dispatch"):
         run(lifecycle.dispatch(Nested.outer, entity_id="one", idempotency_key="key"))
     assert calls == []
     assert lifecycle.get(Nested, "one") is None
@@ -482,17 +482,17 @@ def test_rejected_state_tampering_preserves_existing_snapshot(
     class Existing(Entity):
         state: State = State.DRAFT
 
-        @trigger
+        @flow
         def approve(self) -> object:
             return transition_to(State.APPROVED, outcome="approved")
 
-        @trigger
+        @flow
         def tamper(self) -> object:
             self.__dict__["state"] = State.CANCELLED
             return stay(outcome="invalid")
 
     run(lifecycle.dispatch(Existing.approve, entity_id="one"))
-    with pytest.raises(InvalidTriggerDecisionError, match="modified state directly"):
+    with pytest.raises(InvalidFlowDecisionError, match="modified state directly"):
         run(lifecycle.dispatch(Existing.tamper, entity_id="one", idempotency_key="key"))
     entity, version = lifecycle.get(Existing, "one") or pytest.fail("missing")
     assert (entity.state, version) == (State.APPROVED, 1)
@@ -508,7 +508,7 @@ def test_async_callable_guard_and_unserializable_result_rolls_back(
     class Guarded(Entity):
         state: State = State.DRAFT
 
-        @trigger(guards=(allowed,))
+        @flow(guards=(allowed,))
         def receive(self) -> object:
             return stay(outcome="accepted", result=object())
 
@@ -519,7 +519,7 @@ def test_async_callable_guard_and_unserializable_result_rolls_back(
         run(lifecycle.dispatch(Guarded.receive, entity_id="blocked"))
 
 
-def test_v1_schema_is_upgraded_to_trigger_history(tmp_path: Path) -> None:
+def test_v1_schema_is_upgraded_to_flow_history(tmp_path: Path) -> None:
     path = tmp_path / "v1.db"
     with sqlite3.connect(path) as connection:
         connection.execute(

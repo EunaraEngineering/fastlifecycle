@@ -11,11 +11,11 @@ from fastlifecycle.domain.entity import Entity
 
 @dataclass(frozen=True, slots=True)
 class DispatchResult:
-    """The canonical result of an accepted trigger dispatch."""
+    """The canonical result of an accepted flow dispatch."""
 
     entity_id: str
     entity_type: str
-    trigger: str
+    flow: str
     outcome: str
     source_state: Any
     target_state: Any
@@ -27,12 +27,12 @@ class DispatchResult:
 
 @dataclass(frozen=True, slots=True)
 class HistoryRecord:
-    """An append-only record of one successfully committed trigger."""
+    """An append-only record of one successfully committed flow."""
 
     id: int
     entity_id: str
     entity_type: str
-    trigger: str
+    flow: str
     outcome: str
     source_state: Any
     target_state: Any
@@ -72,7 +72,7 @@ class ClaimedJob(PendingJob):
 
 @dataclass(frozen=True, slots=True)
 class StoredCommand:
-    """Persistence-neutral accepted trigger result."""
+    """Persistence-neutral accepted flow result."""
 
     entity_id: str
     entity_type: str

@@ -19,7 +19,7 @@ from fastlifecycle.application.models import (
 )
 from fastlifecycle.domain.entity import Job
 from fastlifecycle.domain.errors import (
-    ConcurrentTriggerError,
+    ConcurrentFlowError,
     IdempotencyConflictError,
     SchemaNotReadyError,
     UnsupportedSchemaError,
@@ -617,7 +617,7 @@ class SQLiteStorage:
         trigger: str,
         inputs: dict[str, Any],
     ) -> StoredCommand | None:
-        """Return an existing equivalent command before trigger code is invoked."""
+        """Return an existing equivalent command before flow code is invoked."""
         inputs_json = _encode(inputs)
         with self._connect() as connection:
             return self._existing_command(
@@ -646,7 +646,7 @@ class SQLiteStorage:
         idempotency_key: str | None,
         jobs: tuple[Job, ...],
     ) -> StoredCommand:
-        """Atomically store state, audit history, and a successful trigger record."""
+        """Atomically store state, audit history, and a successful flow record."""
         inputs_json = _encode(inputs)
         result_json = _encode(result)
         values_json = _encode(entity_values)
@@ -677,7 +677,7 @@ class SQLiteStorage:
                 ).fetchone()
                 actual_version = 0 if row is None else int(row["version"])
                 if actual_version != expected_version:
-                    raise ConcurrentTriggerError(
+                    raise ConcurrentFlowError(
                         entity_type=entity_type,
                         entity_id=entity_id,
                         expected=expected_version,
@@ -817,7 +817,7 @@ class SQLiteStorage:
         if row["trigger_name"] != trigger or row["inputs_json"] != inputs_json:
             raise IdempotencyConflictError(
                 f"Idempotency key {idempotency_key!r} for {entity_type} {entity_id!r} "
-                "was already used for a different trigger."
+                "was already used for a different flow."
             )
         return StoredCommand(
             entity_id=entity_id,
@@ -846,7 +846,7 @@ class SQLiteStorage:
                 id=int(row["id"]),
                 entity_id=entity_id,
                 entity_type=entity_type,
-                trigger=str(row["trigger_name"]),
+                flow=str(row["trigger_name"]),
                 outcome=str(row["outcome"]),
                 source_state=_decode(str(row["source_state_json"])),
                 target_state=_decode(str(row["target_state_json"])),

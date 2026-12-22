@@ -11,57 +11,57 @@ class DirectJobExecutionError(FastLifecycleError):
     """A decorated job was called directly instead of by a runner."""
 
 
-class TriggerError(FastLifecycleError):
-    """Base class for rejected triggers."""
+class FlowError(FastLifecycleError):
+    """Base class for rejected flows."""
 
 
-class TriggerInputError(TriggerError):
-    """The arguments supplied to a trigger do not match its signature."""
+class FlowInputError(FlowError):
+    """The arguments supplied to a flow do not match its signature."""
 
 
-class InvalidStateError(TriggerError):
-    """A trigger was attempted from a state it does not accept."""
+class InvalidStateError(FlowError):
+    """A flow was attempted from a state it does not accept."""
 
     def __init__(
         self,
         *,
         entity_type: str,
         entity_id: str,
-        trigger: str,
+        flow: str,
         expected: tuple[object, ...],
         actual: object,
     ) -> None:
         super().__init__(
-            f"Cannot dispatch trigger {trigger!r} for {entity_type} {entity_id!r}: "
+            f"Cannot dispatch flow {flow!r} for {entity_type} {entity_id!r}: "
             f"expected state {expected!r}, got {actual!r}."
         )
 
 
-class GuardRejectedError(TriggerError):
-    """A trigger guard returned false."""
+class GuardRejectedError(FlowError):
+    """A flow guard returned false."""
 
 
-class InvariantError(TriggerError):
-    """An entity invariant did not hold after a trigger."""
+class InvariantError(FlowError):
+    """An entity invariant did not hold after a flow."""
 
 
-class InvalidTriggerDecisionError(TriggerError):
-    """A trigger handler returned an invalid decision or mutated state directly."""
+class InvalidFlowDecisionError(FlowError):
+    """A flow handler returned an invalid decision or mutated state directly."""
 
 
-class ConcurrentTriggerError(TriggerError):
-    """The stored entity version changed before the trigger was committed."""
+class ConcurrentFlowError(FlowError):
+    """The stored entity version changed before the flow was committed."""
 
     def __init__(
         self, *, entity_type: str, entity_id: str, expected: int, actual: int
     ) -> None:
         super().__init__(
-            f"Concurrent trigger for {entity_type} {entity_id!r}: expected version "
+            f"Concurrent flow for {entity_type} {entity_id!r}: expected version "
             f"{expected}, got {actual}."
         )
 
 
-class IdempotencyConflictError(TriggerError):
+class IdempotencyConflictError(FlowError):
     """An idempotency key was reused for a different command."""
 
 
