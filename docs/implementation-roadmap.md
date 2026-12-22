@@ -29,6 +29,67 @@ durable external-effect delivery. An experimental SQLite job prototype records
 pending jobs and supports leased local execution and retry; it is not a
 production delivery guarantee.
 
+## MVP extension — per-entity flow queue
+
+The current SQLite implementation records and serializes submitted flows per
+entity, blocks uncertain attempts, and allows audited manual resolution. The
+dispatching task runs its own command; there is no independent worker or
+automatic execution of a pending command after its submitter exits. The broader
+recovery and external-effect design below remains future work. Persist flow
+commands in framework-owned tables in the same database, keyed by entity type
+and ID. Commands for one
+entity should be claimed and processed one at a time in database acceptance
+order; different entities may progress concurrently. Prioritize consistency
+over availability: when safe continuation cannot be established, block the
+affected entity rather than start another potentially overlapping flow.
+Define ordering at the database acceptance boundary, not by request arrival
+time across processes. Keep optimistic version checks as a final safeguard.
+
+Every accepted invocation should have a queryable operational record linked to
+the entity, flow, idempotency key, inputs, queue order, timestamps, status,
+attempts, outcome, and error as applicable. Record failures as well as
+successes so operators can troubleshoot them without treating failed flows as
+successful entity history. Define how rejected requests are recorded, which
+data is retained or redacted, and how retries and duplicate invocations relate
+to the original command and its attempts.
+
+For the MVP, mark a flow whose execution has definitively ended as failed and
+allow the next queued flow to proceed only when its external effects are also
+resolved. An interrupted execution or an uncertain external effect blocks the
+entity until it is reconciled and the prior executor is confirmed unable to
+continue. Record and audit manual resolution. A caller awaiting `dispatch`
+waits for its command's result or failure. Calling an async function without awaiting or scheduling it
+does not execute or enqueue it in Python; callers wanting deferred execution
+must schedule and supervise a task or use a future explicit submission API.
+Specify worker ownership, task cancellation, shutdown, and what happens to an
+accepted command if its waiting caller goes away.
+
+Investigate a supervisor and ownership records with per-attempt fencing
+tokens. A heartbeat or expired lease may detect a suspected failure and raise
+an alert; it must not by itself authorize another execution. A token can reject
+stale commits but cannot stop an old handler or undo an external effect. Block
+until the prior executor is known to have stopped and outstanding effects are
+resolved; applications must protect effects with appropriate idempotency and
+reconciliation. Test acceptance order, competing workers, different entities, failure followed by
+the next command, duplicate submissions, lease expiry, stale workers,
+crash/restart, uncertain effects, audited recovery, and caller cancellation
+against real SQLite.
+
+Research an explicit external-effect registration mechanism: persist an
+effect's intent, stable operation identity, entity, command and attempt before
+calling the provider, and record its outcome or uncertainty afterward. Study
+provider idempotency, result lookup, reconciliation, cancellation, timeouts,
+privacy, and retention. If a provider cannot establish an outcome or safely
+deduplicate, require operator resolution instead of assuming an effect is safe
+to repeat. This is a research direction, not an implemented API or a guarantee
+that arbitrary external effects can be controlled.
+
+Later work should investigate explicit transaction boundaries involving
+application domain data, compensation or rollback jobs, and other recovery
+mechanisms. A compensation is a separate business operation, not a database
+rollback of an external effect. Define their failure behavior and test coverage
+before promising atomicity or recovery across external services.
+
 ## Trigger-driven lifecycle decision
 
 The public, registrable contract is a trigger, not a predeclared edge in a

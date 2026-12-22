@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import socket
 import sqlite3
 import time
 import uuid
@@ -27,7 +29,7 @@ from fastlifecycle.domain.errors import (
 from fastlifecycle.domain.serialization import decode_json as _decode
 from fastlifecycle.domain.serialization import encode_json as _encode
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 
 def _timestamp() -> str:
@@ -64,6 +66,24 @@ class AttemptRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class FlowQueueRecord:
+    """A command's durable queue status for operator inspection."""
+
+    id: int
+    flow: str
+    idempotency_key: str
+    inputs: dict[str, Any]
+    status: str
+    owner: str
+    process_id: int
+    hostname: str
+    created_at: str
+    started_at: str | None
+    finished_at: str | None
+    error: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class SQLiteSettings:
     """Explicit configuration for the supported SQLite storage adapter."""
 
@@ -94,6 +114,191 @@ class SQLiteStorage:
     @property
     def path(self) -> str:
         return str(self.settings.path)
+
+    def enqueue_flow(
+        self,
+        *,
+        entity_type: str,
+        entity_id: str,
+        flow: str,
+        idempotency_key: str,
+        inputs: dict[str, Any],
+        owner: str,
+    ) -> tuple[int, bool]:
+        """Persist a command before its handler is invoked."""
+        inputs_json = _encode(inputs)
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = connection.execute(
+                    "SELECT id, flow, inputs_json FROM fastlifecycle_flow_queue "
+                    "WHERE entity_type = ? AND entity_id = ? AND idempotency_key = ?",
+                    (entity_type, entity_id, idempotency_key),
+                ).fetchone()
+                if row is not None:
+                    if row["flow"] != flow or row["inputs_json"] != inputs_json:
+                        raise IdempotencyConflictError(
+                            f"Idempotency key {idempotency_key!r} for "
+                            f"{entity_type} {entity_id!r} was already used "
+                            "for a different flow or inputs."
+                        )
+                    connection.execute(
+                        "INSERT INTO fastlifecycle_flow_invocations "
+                        "(command_id, created_at, duplicate) VALUES (?, ?, 1)",
+                        (row["id"], _timestamp()),
+                    )
+                    connection.execute("COMMIT")
+                    return int(row["id"]), False
+                cursor = connection.execute(
+                    "INSERT INTO fastlifecycle_flow_queue "
+                    "(entity_type, entity_id, flow, idempotency_key, inputs_json, "
+                    "status, owner, process_id, hostname, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)",
+                    (
+                        entity_type,
+                        entity_id,
+                        flow,
+                        idempotency_key,
+                        inputs_json,
+                        owner,
+                        os.getpid(),
+                        socket.gethostname(),
+                        _timestamp(),
+                    ),
+                )
+                assert cursor.lastrowid is not None
+                command_id = cursor.lastrowid
+                connection.execute(
+                    "INSERT INTO fastlifecycle_flow_invocations "
+                    "(command_id, created_at, duplicate) VALUES (?, ?, 0)",
+                    (command_id, _timestamp()),
+                )
+                connection.execute("COMMIT")
+                return command_id, True
+            except BaseException:
+                connection.execute("ROLLBACK")
+                raise
+
+    def claim_flow(self, *, command_id: int, owner: str) -> bool:
+        """Claim the first pending flow with no earlier unfinished work."""
+        with self._connect() as connection:
+            updated = connection.execute(
+                "UPDATE fastlifecycle_flow_queue AS q "
+                "SET status = 'running', started_at = ? "
+                "WHERE q.id = ? AND q.owner = ? AND q.status = 'pending' "
+                "AND NOT EXISTS (SELECT 1 FROM fastlifecycle_flow_queue AS p "
+                "WHERE p.entity_type = q.entity_type AND p.entity_id = q.entity_id "
+                "AND p.id < q.id AND p.status IN ('pending', 'running', 'uncertain'))",
+                (_timestamp(), command_id, owner),
+            ).rowcount
+            return updated == 1
+
+    def flow_status(self, command_id: int) -> tuple[str, str | None]:
+        """Read one queued command's status."""
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT status, error FROM fastlifecycle_flow_queue WHERE id = ?",
+                (command_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"Flow command {command_id} does not exist.")
+            return str(row["status"]), row["error"]
+
+    def flows_for_entity(
+        self, *, entity_type: str, entity_id: str
+    ) -> list[FlowQueueRecord]:
+        """Read queued commands in database acceptance order."""
+        self.check_compatible()
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM fastlifecycle_flow_queue "
+                "WHERE entity_type = ? AND entity_id = ? ORDER BY id",
+                (entity_type, entity_id),
+            ).fetchall()
+        return [
+            FlowQueueRecord(
+                id=int(row["id"]),
+                flow=str(row["flow"]),
+                idempotency_key=str(row["idempotency_key"]),
+                inputs=_decode(row["inputs_json"]),
+                status=str(row["status"]),
+                owner=str(row["owner"]),
+                process_id=int(row["process_id"]),
+                hostname=str(row["hostname"]),
+                created_at=str(row["created_at"]),
+                started_at=row["started_at"],
+                finished_at=row["finished_at"],
+                error=row["error"],
+            )
+            for row in rows
+        ]
+
+    def settle_flow(
+        self,
+        *,
+        command_id: int,
+        owner: str,
+        status: str,
+        error: str | None = None,
+    ) -> None:
+        """Record an owned command's terminal or uncertain state."""
+        with self._connect() as connection:
+            updated = connection.execute(
+                "UPDATE fastlifecycle_flow_queue SET status = ?, finished_at = ?, "
+                "error = ? WHERE id = ? AND owner = ? "
+                "AND status IN ('pending', 'running')",
+                (status, _timestamp(), error, command_id, owner),
+            ).rowcount
+            if updated != 1:
+                raise RuntimeError(f"Flow command {command_id} is no longer owned.")
+
+    def resolve_interrupted_flow(
+        self, *, command_id: int, actor: str, reason: str
+    ) -> None:
+        """Mark an interrupted flow failed after manual verification.
+
+        The operator must first confirm that the old executor has stopped and
+        reconcile every possible external effect. This method cannot verify those
+        facts, and must not be used while the original handler can still run.
+        """
+        if not actor.strip() or not reason.strip():
+            raise ValueError("An actor and reason are required for flow resolution.")
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = connection.execute(
+                    "SELECT entity_type, entity_id, idempotency_key, status "
+                    "FROM fastlifecycle_flow_queue WHERE id = ?",
+                    (command_id,),
+                ).fetchone()
+                if row is None or row["status"] not in (
+                    "pending",
+                    "running",
+                    "uncertain",
+                ):
+                    raise ValueError(f"Flow command {command_id} is not interrupted.")
+                committed = connection.execute(
+                    "SELECT 1 FROM fastlifecycle_commands WHERE entity_type = ? "
+                    "AND entity_id = ? AND idempotency_key = ?",
+                    (row["entity_type"], row["entity_id"], row["idempotency_key"]),
+                ).fetchone()
+                resolution = "completed" if committed is not None else "failed"
+                now = _timestamp()
+                connection.execute(
+                    "UPDATE fastlifecycle_flow_queue SET status = ?, finished_at = ? "
+                    "WHERE id = ?",
+                    (resolution, now, command_id),
+                )
+                connection.execute(
+                    "INSERT INTO fastlifecycle_flow_resolutions "
+                    "(command_id, actor, reason, resolution, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (command_id, actor, reason, resolution, now),
+                )
+                connection.execute("COMMIT")
+            except BaseException:
+                connection.execute("ROLLBACK")
+                raise
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(
@@ -164,6 +369,38 @@ class SQLiteStorage:
 
                     migrate_process_schema(connection)
                     version = 6
+                if version < 7:
+                    connection.execute(
+                        "CREATE TABLE fastlifecycle_flow_queue ("
+                        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        "entity_type TEXT NOT NULL, entity_id TEXT NOT NULL, "
+                        "flow TEXT NOT NULL, idempotency_key TEXT NOT NULL, "
+                        "inputs_json TEXT NOT NULL, status TEXT NOT NULL, "
+                        "owner TEXT NOT NULL, process_id INTEGER NOT NULL, "
+                        "hostname TEXT NOT NULL, created_at TEXT NOT NULL, "
+                        "started_at TEXT, finished_at TEXT, error TEXT, "
+                        "UNIQUE(entity_type, entity_id, idempotency_key))"
+                    )
+                    connection.execute(
+                        "CREATE INDEX fastlifecycle_flow_queue_entity_idx "
+                        "ON fastlifecycle_flow_queue(entity_type, entity_id, id)"
+                    )
+                    connection.execute(
+                        "CREATE TABLE fastlifecycle_flow_resolutions ("
+                        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        "command_id INTEGER NOT NULL "
+                        "REFERENCES fastlifecycle_flow_queue(id), "
+                        "actor TEXT NOT NULL, reason TEXT NOT NULL, "
+                        "resolution TEXT NOT NULL, created_at TEXT NOT NULL)"
+                    )
+                    connection.execute(
+                        "CREATE TABLE fastlifecycle_flow_invocations ("
+                        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        "command_id INTEGER NOT NULL "
+                        "REFERENCES fastlifecycle_flow_queue(id), "
+                        "created_at TEXT NOT NULL, duplicate INTEGER NOT NULL)"
+                    )
+                    version = 7
                 connection.execute("DELETE FROM fastlifecycle_schema_version")
                 connection.execute(
                     "INSERT INTO fastlifecycle_schema_version(version) VALUES (?)",

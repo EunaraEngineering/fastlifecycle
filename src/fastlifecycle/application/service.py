@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import uuid
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from typing import TypeVar
@@ -16,6 +18,7 @@ from fastlifecycle.domain.errors import (
     ConcurrentFlowError,
     EntityAlreadyExistsError,
     EntityNotFoundError,
+    FlowError,
     FlowInputError,
     InvalidFlowDecisionError,
     InvalidStateError,
@@ -49,7 +52,7 @@ class FastLifecycle:
         expected_version: int | None = None,
         **inputs: object,
     ) -> DispatchResult:
-        """Await and atomically persist an accepted flow decision."""
+        """Enqueue a command, then await its serialized execution."""
         if not isinstance(flow, Flow) or flow.owner is None:
             raise FlowInputError(
                 "Pass a flow declared with @flow, for example Order.receive_message."
@@ -60,8 +63,85 @@ class FastLifecycle:
             raise FlowInputError("idempotency_key must be a non-empty string.")
         flow.validate_arguments(dict(inputs))
         self._storage.check_compatible()
+        type_name = _entity_type_name(flow.owner)
+        owner = uuid.uuid4().hex
+        command_id, submitted = self._storage.enqueue_flow(
+            entity_type=type_name,
+            entity_id=entity_id,
+            flow=flow.name,
+            idempotency_key=idempotency_key,
+            inputs=dict(inputs),
+            owner=owner,
+        )
+        started = False
 
-        entity_type = flow.owner
+        def mark_started() -> None:
+            nonlocal started
+            started = True
+
+        try:
+            while True:
+                status, error = self._storage.flow_status(command_id)
+                if status == "completed":
+                    duplicate = self._storage.find_command(
+                        entity_type=type_name,
+                        entity_id=entity_id,
+                        idempotency_key=idempotency_key,
+                        trigger=flow.name,
+                        inputs=dict(inputs),
+                    )
+                    if duplicate is None:
+                        raise FlowError(
+                            f"Completed flow command {command_id} has no result."
+                        )
+                    return _dispatch_result(duplicate)
+                if status in ("failed", "uncertain"):
+                    submitted = False
+                    raise FlowError(
+                        f"Flow command {command_id} is {status}: "
+                        f"{error or 'no details'}"
+                    )
+                if submitted and self._storage.claim_flow(
+                    command_id=command_id, owner=owner
+                ):
+                    break
+                await asyncio.sleep(0.05)
+            result = await self._dispatch_one(
+                flow,
+                mark_started,
+                flow.owner,
+                entity_id=entity_id,
+                idempotency_key=idempotency_key,
+                expected_version=expected_version,
+                **inputs,
+            )
+        except BaseException as error:
+            if submitted:
+                self._storage.settle_flow(
+                    command_id=command_id,
+                    owner=owner,
+                    status="uncertain" if started else "failed",
+                    error=f"{type(error).__name__}: {error}",
+                )
+            raise
+        self._storage.settle_flow(
+            command_id=command_id, owner=owner, status="completed"
+        )
+        return result
+
+    async def _dispatch_one(
+        self,
+        flow: Flow,
+        mark_started: Callable[[], None],
+        entity_type: type[Entity],
+        /,
+        *,
+        entity_id: str,
+        idempotency_key: str,
+        expected_version: int | None,
+        **inputs: object,
+    ) -> DispatchResult:
+        """Run one claimed command and persist its accepted decision."""
         type_name = _entity_type_name(entity_type)
         duplicate = self._storage.find_command(
             entity_type=type_name,
@@ -121,6 +201,7 @@ class FastLifecycle:
                 actual=source_state,
             )
         method = flow._function.__get__(entity, entity_type)
+        mark_started()
         decision = await self._execution.run(method, **inputs)
         if not isinstance(decision, FlowDecision):
             raise InvalidFlowDecisionError(
