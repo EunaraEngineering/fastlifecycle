@@ -14,12 +14,12 @@ from fastlifecycle import (
     SCHEMA_VERSION,
     ConcurrentFlowError,
     Entity,
+    EntityAlreadyExistsError,
+    EntityNotFoundError,
     FastLifecycle,
     FlowInputError,
-    GuardRejectedError,
     IdempotencyConflictError,
     InvalidFlowDecisionError,
-    InvalidStateError,
     InvariantError,
     LocalExecution,
     SchemaNotReadyError,
@@ -46,7 +46,7 @@ class Invoice(Entity):
     amount: int = 1
     approved_by: str | None = None
 
-    @flow(from_states=[State.DRAFT], guards=("can_approve",))
+    @flow(is_creation=True)
     async def receive_payment(self, approved: bool, actor: str) -> object:
         if approved:
             self.approved_by = actor
@@ -57,12 +57,9 @@ class Invoice(Entity):
             )
         return stay(outcome="payment_pending", result={"actor": actor})
 
-    @flow(from_states=State.DRAFT)
+    @flow(is_creation=True)
     def cancel(self, reason: str) -> object:
         return transition_to(State.CANCELLED, outcome="cancelled", result=reason)
-
-    def can_approve(self) -> bool:
-        return self.amount > 0
 
     @invariant
     def approved_has_actor(self) -> bool:
@@ -71,6 +68,10 @@ class Invoice(Entity):
 
 class RefreshableInvoice(Entity):
     state: State = State.DRAFT
+
+    @flow(is_creation=True)
+    def create(self) -> object:
+        return stay(outcome="created")
 
     @flow
     def receive_message(self, note: str) -> object:
@@ -126,6 +127,7 @@ def test_stay_is_an_accepted_audited_outcome(lifecycle: FastLifecycle) -> None:
             entity_id="invoice-1",
             approved=False,
             actor="ada",
+            idempotency_key="test-test_lifecycle-125",
         )
     )
     assert (result.outcome, result.state_changed, result.version) == (
@@ -193,34 +195,59 @@ def test_reused_key_for_different_flow_input_is_rejected(
 
 def test_rejections_leave_no_accepted_flow_record(lifecycle: FastLifecycle) -> None:
     with pytest.raises(FlowInputError):
-        run(lifecycle.dispatch(Invoice.cancel, entity_id="invoice-1"))
-
-    class Guarded(Entity):
-        state: State = State.DRAFT
-
-        @flow(from_states=State.DRAFT, guards=("allowed",))
-        def receive(self) -> object:
-            return stay(outcome="ignored")
-
-        def allowed(self) -> bool:
-            return False
-
-    with pytest.raises(GuardRejectedError):
-        run(lifecycle.dispatch(Guarded.receive, entity_id="invoice-1"))
-    assert lifecycle.get(Guarded, "invoice-1") is None
-
-
-def test_state_and_version_conflicts_are_actionable(lifecycle: FastLifecycle) -> None:
-    run(lifecycle.dispatch(Invoice.cancel, entity_id="invoice-1", reason="nope"))
-    with pytest.raises(InvalidStateError):
-        run(lifecycle.dispatch(Invoice.cancel, entity_id="invoice-1", reason="again"))
-    with pytest.raises(ConcurrentFlowError):
         run(
             lifecycle.dispatch(
                 Invoice.cancel,
                 entity_id="invoice-1",
-                reason="old",
+                idempotency_key="test-test_lifecycle-197",
+            )
+        )
+
+    with pytest.raises(EntityNotFoundError):
+        run(
+            lifecycle.dispatch(
+                RefreshableInvoice.receive_message,
+                entity_id="missing",
+                note="x",
+                idempotency_key="test-test_lifecycle-201",
+            )
+        )
+    assert lifecycle.get(RefreshableInvoice, "missing") is None
+
+
+def test_state_and_version_conflicts_are_actionable(lifecycle: FastLifecycle) -> None:
+    run(
+        lifecycle.dispatch(
+            Invoice.cancel,
+            entity_id="invoice-1",
+            reason="nope",
+            idempotency_key="test-test_lifecycle-209",
+        )
+    )
+    with pytest.raises(EntityAlreadyExistsError):
+        run(
+            lifecycle.dispatch(
+                Invoice.cancel,
+                entity_id="invoice-1",
+                reason="again",
+                idempotency_key="test-test_lifecycle-211",
+            )
+        )
+    run(
+        lifecycle.dispatch(
+            RefreshableInvoice.create,
+            entity_id="invoice-1",
+            idempotency_key="test-test_lifecycle-212",
+        )
+    )
+    with pytest.raises(ConcurrentFlowError):
+        run(
+            lifecycle.dispatch(
+                RefreshableInvoice.receive_message,
+                entity_id="invoice-1",
+                note="old",
                 expected_version=0,
+                idempotency_key="test-test_lifecycle-215",
             )
         )
 
@@ -231,31 +258,55 @@ def test_invalid_decisions_and_direct_state_mutation_do_not_commit(
     class Broken(Entity):
         state: State = State.DRAFT
 
-        @flow
+        @flow(is_creation=True)
         def no_decision(self) -> object:
             return None
 
-        @flow
+        @flow(is_creation=True)
         def direct_mutation(self) -> object:
             self.state = State.APPROVED
             return transition_to(State.APPROVED, outcome="invalid")
 
-        @flow
+        @flow(is_creation=True)
         def missing_outcome(self) -> object:
             return stay(outcome="")
 
-        @flow
+        @flow(is_creation=True)
         def wrong_target(self) -> object:
             return transition_to("approved", outcome="invalid")
 
     with pytest.raises(InvalidFlowDecisionError, match="must return"):
-        run(lifecycle.dispatch(Broken.no_decision, entity_id="invoice-1"))
+        run(
+            lifecycle.dispatch(
+                Broken.no_decision,
+                entity_id="invoice-1",
+                idempotency_key="test-test_lifecycle-248",
+            )
+        )
     with pytest.raises(InvalidFlowDecisionError, match="modified state"):
-        run(lifecycle.dispatch(Broken.direct_mutation, entity_id="invoice-2"))
+        run(
+            lifecycle.dispatch(
+                Broken.direct_mutation,
+                entity_id="invoice-2",
+                idempotency_key="test-test_lifecycle-250",
+            )
+        )
     with pytest.raises(InvalidFlowDecisionError, match="non-empty outcome"):
-        run(lifecycle.dispatch(Broken.missing_outcome, entity_id="invoice-3"))
+        run(
+            lifecycle.dispatch(
+                Broken.missing_outcome,
+                entity_id="invoice-3",
+                idempotency_key="test-test_lifecycle-252",
+            )
+        )
     with pytest.raises(InvalidFlowDecisionError, match="does not match"):
-        run(lifecycle.dispatch(Broken.wrong_target, entity_id="invoice-4"))
+        run(
+            lifecycle.dispatch(
+                Broken.wrong_target,
+                entity_id="invoice-4",
+                idempotency_key="test-test_lifecycle-254",
+            )
+        )
     assert lifecycle.get(Broken, "invoice-1") is None
     assert lifecycle.get(Broken, "invoice-2") is None
     assert lifecycle.get(Broken, "invoice-3") is None
@@ -279,7 +330,7 @@ def test_invariant_failure_does_not_commit(tmp_path: Path) -> None:
     class BrokenInvoice(Entity):
         state: State = State.DRAFT
 
-        @flow
+        @flow(is_creation=True)
         def receive(self) -> object:
             return transition_to(State.APPROVED, outcome="approved")
 
@@ -291,7 +342,13 @@ def test_invariant_failure_does_not_commit(tmp_path: Path) -> None:
     storage.migrate()
     local = FastLifecycle(storage)
     with pytest.raises(InvariantError):
-        run(local.dispatch(BrokenInvoice.receive, entity_id="invoice-1"))
+        run(
+            local.dispatch(
+                BrokenInvoice.receive,
+                entity_id="invoice-1",
+                idempotency_key="test-test_lifecycle-290",
+            )
+        )
     assert local.get(BrokenInvoice, "invoice-1") is None
 
 
@@ -305,6 +362,7 @@ def test_type_validation_and_entity_construction_errors(
                 entity_id="bad-input",
                 approved="yes",
                 actor="ada",
+                idempotency_key="test-test_lifecycle-299",
             )
         )
     with pytest.raises(TypeError, match="Unknown fields"):
@@ -323,17 +381,30 @@ def test_type_validation_and_entity_construction_errors(
 def test_flow_without_state_filter_updates_existing_entity(
     lifecycle: FastLifecycle,
 ) -> None:
+    run(
+        lifecycle.dispatch(
+            RefreshableInvoice.create,
+            entity_id="invoice-1",
+            idempotency_key="test-test_lifecycle-322",
+        )
+    )
     first = run(
         lifecycle.dispatch(
-            RefreshableInvoice.receive_message, entity_id="invoice-1", note="first"
+            RefreshableInvoice.receive_message,
+            entity_id="invoice-1",
+            note="first",
+            idempotency_key="test-test_lifecycle-324",
         )
     )
     second = run(
         lifecycle.dispatch(
-            RefreshableInvoice.receive_message, entity_id="invoice-1", note="again"
+            RefreshableInvoice.receive_message,
+            entity_id="invoice-1",
+            note="again",
+            idempotency_key="test-test_lifecycle-329",
         )
     )
-    assert (first.version, second.version, second.state_changed) == (1, 2, False)
+    assert (first.version, second.version, second.state_changed) == (2, 3, False)
     with pytest.raises(FlowInputError, match=r"lifecycle\.dispatch"):
         RefreshableInvoice().receive_message(note="direct")
 
@@ -344,7 +415,7 @@ def test_direct_flow_calls_cannot_execute_handlers(lifecycle: FastLifecycle) -> 
     class Direct(Entity):
         state: State = State.DRAFT
 
-        @flow
+        @flow(is_creation=True)
         def sync_handler(self) -> object:
             calls.append("sync")
             return stay(outcome="ok")
@@ -365,15 +436,34 @@ def test_direct_flow_calls_cannot_execute_handlers(lifecycle: FastLifecycle) -> 
         delattr(entity, "sync_handler")
     assert calls == []
     assert lifecycle.get(Direct, "one") is None
-    run(lifecycle.dispatch(Direct.sync_handler, entity_id="one"))
-    run(lifecycle.dispatch(Direct.async_handler, entity_id="one"))
+    run(
+        lifecycle.dispatch(
+            Direct.sync_handler,
+            entity_id="one",
+            idempotency_key="test-test_lifecycle-365",
+        )
+    )
+    run(
+        lifecycle.dispatch(
+            Direct.async_handler,
+            entity_id="one",
+            idempotency_key="test-test_lifecycle-366",
+        )
+    )
     assert calls == ["sync", "async"]
 
 
 def test_state_cannot_be_assigned_or_deleted_on_loaded_entity(
     lifecycle: FastLifecycle,
 ) -> None:
-    run(lifecycle.dispatch(Invoice.cancel, entity_id="one", reason="cancel"))
+    run(
+        lifecycle.dispatch(
+            Invoice.cancel,
+            entity_id="one",
+            reason="cancel",
+            idempotency_key="test-test_lifecycle-373",
+        )
+    )
     entity, version = lifecycle.get(Invoice, "one") or pytest.fail("missing")
     with pytest.raises(InvalidFlowDecisionError, match="modified state directly"):
         entity.state = State.DRAFT
@@ -384,27 +474,11 @@ def test_state_cannot_be_assigned_or_deleted_on_loaded_entity(
     assert len(lifecycle.history(Invoice, "one")) == 1
 
 
-def test_state_changes_in_guards_and_invariants_are_rejected(
-    lifecycle: FastLifecycle,
-) -> None:
-    calls: list[str] = []
-
-    class BadGuard(Entity):
-        state: State = State.DRAFT
-
-        def change_state(self) -> bool:
-            self.__dict__["state"] = State.APPROVED
-            return True
-
-        @flow(guards=("change_state",))
-        def receive(self) -> object:
-            calls.append("handler")
-            return stay(outcome="ok")
-
+def test_state_changes_in_invariants_are_rejected(lifecycle: FastLifecycle) -> None:
     class BadInvariant(Entity):
         state: State = State.DRAFT
 
-        @flow
+        @flow(is_creation=True)
         def receive(self) -> object:
             return transition_to(State.APPROVED, outcome="ok")
 
@@ -413,20 +487,13 @@ def test_state_changes_in_guards_and_invariants_are_rejected(
             self.__dict__["state"] = State.CANCELLED
             return True
 
-    with pytest.raises(InvalidFlowDecisionError, match=r"Guard.*modified state"):
-        run(
-            lifecycle.dispatch(BadGuard.receive, entity_id="one", idempotency_key="key")
-        )
     with pytest.raises(InvalidFlowDecisionError, match=r"Invariant.*modified state"):
         run(
             lifecycle.dispatch(
                 BadInvariant.receive, entity_id="one", idempotency_key="key"
             )
         )
-    assert calls == []
-    assert lifecycle.get(BadGuard, "one") is None
     assert lifecycle.get(BadInvariant, "one") is None
-    assert lifecycle.history(BadGuard, "one") == []
     assert lifecycle.history(BadInvariant, "one") == []
 
 
@@ -453,21 +520,44 @@ def test_flow_sources_must_belong_to_entity_state_enum(
     class InvalidSource(Entity):
         state: State = State.DRAFT
 
+        @flow(is_creation=True)
+        def create(self) -> object:
+            return stay(outcome="created")
+
         @flow(from_states=[OtherState.DRAFT])
         def receive(self) -> object:
             return stay(outcome="ok")
 
+    run(
+        lifecycle.dispatch(
+            InvalidSource.create,
+            entity_id="one",
+            idempotency_key="test-test_lifecycle-438",
+        )
+    )
     with pytest.raises(FlowInputError, match="source states from State"):
-        run(lifecycle.dispatch(InvalidSource.receive, entity_id="one"))
-    assert lifecycle.get(InvalidSource, "one") is None
-    assert lifecycle.history(InvalidSource, "one") == []
+        run(
+            lifecycle.dispatch(
+                InvalidSource.receive,
+                entity_id="one",
+                idempotency_key="test-test_lifecycle-440",
+            )
+        )
+    assert len(lifecycle.history(InvalidSource, "one")) == 1
 
 
 def test_state_enum_survives_sqlite_reload(tmp_path: Path) -> None:
     path = tmp_path / "state.db"
     storage = SQLiteStorage(path)
     storage.migrate()
-    run(FastLifecycle(storage).dispatch(Invoice.cancel, entity_id="one", reason="test"))
+    run(
+        FastLifecycle(storage).dispatch(
+            Invoice.cancel,
+            entity_id="one",
+            reason="test",
+            idempotency_key="test-test_lifecycle-448",
+        )
+    )
 
     restored = FastLifecycle(SQLiteStorage(path)).get(Invoice, "one")
     assert restored is not None
@@ -487,12 +577,12 @@ def test_nested_flow_call_cannot_bypass_dispatch(lifecycle: FastLifecycle) -> No
     class Nested(Entity):
         state: State = State.DRAFT
 
-        @flow
+        @flow(is_creation=True)
         def inner(self) -> object:
             calls.append("inner")
             return transition_to(State.APPROVED, outcome="approved")
 
-        @flow
+        @flow(is_creation=True)
         def outer(self) -> object:
             return self.inner()
 
@@ -517,7 +607,7 @@ def test_rejected_state_tampering_preserves_existing_snapshot(
     class Existing(Entity):
         state: State = State.DRAFT
 
-        @flow
+        @flow(is_creation=True)
         def approve(self) -> object:
             return transition_to(State.APPROVED, outcome="approved")
 
@@ -526,7 +616,11 @@ def test_rejected_state_tampering_preserves_existing_snapshot(
             self.__dict__["state"] = State.CANCELLED
             return stay(outcome="invalid")
 
-    run(lifecycle.dispatch(Existing.approve, entity_id="one"))
+    run(
+        lifecycle.dispatch(
+            Existing.approve, entity_id="one", idempotency_key="test-test_lifecycle-507"
+        )
+    )
     with pytest.raises(InvalidFlowDecisionError, match="modified state directly"):
         run(lifecycle.dispatch(Existing.tamper, entity_id="one", idempotency_key="key"))
     entity, version = lifecycle.get(Existing, "one") or pytest.fail("missing")
@@ -534,24 +628,23 @@ def test_rejected_state_tampering_preserves_existing_snapshot(
     assert len(lifecycle.history(Existing, "one")) == 1
 
 
-def test_async_callable_guard_and_unserializable_result_rolls_back(
-    lifecycle: FastLifecycle,
-) -> None:
-    async def allowed(entity: Entity) -> bool:
-        return entity.entity_id == "allowed"
-
-    class Guarded(Entity):
+def test_unserializable_result_rolls_back(lifecycle: FastLifecycle) -> None:
+    class InvalidResult(Entity):
         state: State = State.DRAFT
 
-        @flow(guards=(allowed,))
+        @flow(is_creation=True)
         def receive(self) -> object:
             return stay(outcome="accepted", result=object())
 
     with pytest.raises(TypeError, match="JSON-compatible"):
-        run(lifecycle.dispatch(Guarded.receive, entity_id="allowed"))
-    assert lifecycle.get(Guarded, "allowed") is None
-    with pytest.raises(GuardRejectedError):
-        run(lifecycle.dispatch(Guarded.receive, entity_id="blocked"))
+        run(
+            lifecycle.dispatch(
+                InvalidResult.receive,
+                entity_id="one",
+                idempotency_key="test-test_lifecycle-524",
+            )
+        )
+    assert lifecycle.get(InvalidResult, "one") is None
 
 
 def test_v1_schema_is_upgraded_to_flow_history(tmp_path: Path) -> None:

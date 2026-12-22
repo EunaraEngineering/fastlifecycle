@@ -25,7 +25,7 @@ class OrderState(State):
 class Order(Entity):
     state: OrderState = OrderState.NEW
 
-    @flow
+    @flow(is_creation=True)
     def receive(self) -> object:
         return stay(outcome="received", jobs=(notify.enqueue("one"),))
 
@@ -59,7 +59,11 @@ def prepare(path: Path) -> None:
     storage.migrate()
     with sqlite3.connect(path) as connection:
         connection.execute("CREATE TABLE effects (value TEXT NOT NULL)")
-    asyncio.run(FastLifecycle(storage).dispatch(Order.receive, entity_id="one"))
+    asyncio.run(
+        FastLifecycle(storage).dispatch(
+            Order.receive, entity_id="one", idempotency_key="test-test_job_processes-62"
+        )
+    )
 
 
 def wait_for_effect(path: Path, process: subprocess.Popen[str]) -> None:

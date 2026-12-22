@@ -1,3 +1,6 @@
+> Guard support is deferred beyond the MVP. Earlier design notes below describe
+> proposed guards, not the currently implemented API.
+
 # FastLifecycle implementation roadmap
 
 ## Purpose and status

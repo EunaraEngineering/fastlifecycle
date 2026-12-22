@@ -10,11 +10,12 @@ from fastlifecycle.domain.entity import (
     Entity,
     Flow,
     FlowDecision,
-    validate_guards,
     validate_invariants,
 )
 from fastlifecycle.domain.errors import (
     ConcurrentFlowError,
+    EntityAlreadyExistsError,
+    EntityNotFoundError,
     FlowInputError,
     InvalidFlowDecisionError,
     InvalidStateError,
@@ -44,7 +45,7 @@ class FastLifecycle:
         flow: Flow,
         *,
         entity_id: str,
-        idempotency_key: str | None = None,
+        idempotency_key: str,
         expected_version: int | None = None,
         **inputs: object,
     ) -> DispatchResult:
@@ -55,8 +56,8 @@ class FastLifecycle:
             )
         if not entity_id:
             raise FlowInputError("entity_id must be a non-empty string.")
-        if idempotency_key == "":
-            raise FlowInputError("idempotency_key must be non-empty when supplied.")
+        if not isinstance(idempotency_key, str) or not idempotency_key:
+            raise FlowInputError("idempotency_key must be a non-empty string.")
         flow.validate_arguments(dict(inputs))
         self._storage.check_compatible()
 
@@ -72,6 +73,26 @@ class FastLifecycle:
         if duplicate is not None:
             return _dispatch_result(duplicate)
         snapshot = self._storage.load(entity_type=type_name, entity_id=entity_id)
+        if flow.is_creation and snapshot is not None:
+            # A concurrent identical command may have committed since the first lookup.
+            duplicate = self._storage.find_command(
+                entity_type=type_name,
+                entity_id=entity_id,
+                idempotency_key=idempotency_key,
+                trigger=flow.name,
+                inputs=dict(inputs),
+            )
+            if duplicate is not None:
+                return _dispatch_result(duplicate)
+            raise EntityAlreadyExistsError(
+                f"Cannot dispatch creation flow {flow.name!r}: "
+                f"{type_name} {entity_id!r} already exists."
+            )
+        if not flow.is_creation and snapshot is None:
+            raise EntityNotFoundError(
+                f"Cannot dispatch flow {flow.name!r}: "
+                f"{type_name} {entity_id!r} does not exist."
+            )
         entity, current_version = self._entity_for_dispatch(
             entity_type, entity_id, snapshot
         )
@@ -98,11 +119,6 @@ class FastLifecycle:
                 flow=flow.name,
                 expected=flow.sources,
                 actual=source_state,
-            )
-        await validate_guards(entity, flow)
-        if "state" not in entity.__dict__ or entity.__dict__["state"] != source_state:
-            raise InvalidFlowDecisionError(
-                f"Guard for flow {flow.name!r} modified state directly."
             )
         method = flow._function.__get__(entity, entity_type)
         decision = await self._execution.run(method, **inputs)

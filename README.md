@@ -22,7 +22,7 @@ documentation, and progressive adoption in existing Python applications.
 ## Project status
 
 FastLifecycle 0.1.0 provides the SQLite/local MVP: typed entities,
-public flows with resolved outcomes, guards and invariants, explicit SQLite schema
+public flows with resolved outcomes and invariants, explicit SQLite schema
 migrations, optimistic versions, append-only transition history, and command
 idempotency. An experimental standalone SQLite process scheduler and a separate
 flow-derived job prototype are available; PostgreSQL, production workers,
@@ -93,7 +93,11 @@ class Order(Entity):
     state: OrderState = OrderState.PENDING
     payment_id: str | None = None
 
-    @flow(from_states=[OrderState.PENDING])
+    @flow(is_creation=True)
+    def create(self):
+        return stay(outcome="created")
+
+    @flow(from_states=(OrderState.PENDING,))
     async def receive_payment_message(self, approved: bool, payment_id: str):
         if approved:
             self.payment_id = payment_id
@@ -109,6 +113,12 @@ class Order(Entity):
 storage = SQLiteStorage("fastlifecycle.db")
 storage.migrate()
 lifecycle = FastLifecycle(storage, LocalExecution())
+
+await lifecycle.dispatch(
+    Order.create,
+    entity_id="order-123",
+    idempotency_key="create-order-123",
+)
 
 result = await lifecycle.dispatch(
     Order.receive_payment_message,
@@ -243,7 +253,7 @@ class OrderState(State):
 class Order(Entity):
     state: OrderState = OrderState.PENDING
 
-    @flow
+    @flow(is_creation=True)
     def confirm(self, order_id: str):
         return stay(outcome="confirmed", jobs=(notify_customer.enqueue(order_id),))
 
@@ -341,16 +351,33 @@ Integration tests exercise competing local processes and recovery after a worker
 process exits following an external effect; they demonstrate that effect can be
 repeated and do not establish production delivery guarantees.
 
-### Flows, decisions, guards, and invariants
+### Flows, decisions, and invariants
 
-Flows are the public, registrable lifecycle contracts. A flow may be
-accepted from declared `from_states`, but its handler decides the outcome with
+Flows are the public, registrable lifecycle contracts. Set `is_creation=True`
+on a flow that creates a new entity. Creation fails with
+`EntityAlreadyExistsError` when the entity exists; ordinary flows fail with
+`EntityNotFoundError` when it does not. A repeated command with the same
+idempotency key and inputs returns its original result before existence checks.
+Concurrent creation commands can both run their handlers, but at most one can
+commit a new entity. Conflicting commits raise `ConcurrentFlowError`.
+
+Each `dispatch` requires a non-empty `idempotency_key` identifying the command.
+Reuse that key for retries of the same flow and inputs; use a different key for
+a different command. The key is scoped to an entity type and ID. This is a
+breaking change for callers that omitted it. It prevents duplicate command
+commits, but does not guarantee a handler or external effect runs only once.
+
+An ordinary flow accepts a sequence of state enum members in `from_states`.
+`None` and empty sequences permit any existing state. Creation flows cannot
+specify non-empty `from_states`: no persisted source state exists. Removing the
+formerly supported `guards` argument is a breaking API change; guard support is
+future work. The handler decides the outcome with
 `transition_to(target, outcome=...)` or `stay(outcome=...)`. A `stay` decision
 is persisted and versioned like any other accepted flow. Directly assigning
 to or deleting `state` on an initialized entity is rejected. Call flows via
-`lifecycle.dispatch(Order.flow_name, entity_id=...)`; direct calls on an
+`lifecycle.dispatch(Order.flow_name, entity_id=..., idempotency_key=...)`; direct calls on an
 entity instance are rejected before the handler executes. The dispatcher also
-checks that guards, handlers, and invariants do not modify state directly,
+checks that handlers and invariants do not modify state directly,
 including in-place changes, before committing the resolved decision.
 
 These checks protect the supported Python API against accidental bypasses; they
@@ -359,10 +386,9 @@ internals or writes directly to the database. Direct invocation of a flow on
 an entity and direct state assignment on an initialized entity, previously
 possible in memory, now raise exceptions; use `dispatch` and `transition_to`.
 
-Pass guards by method name or callable. Mark a zero-argument instance method
-with `@invariant`; every invariant runs after the resolved target state is
-applied and before anything is committed. A failed input check, guard, or
-invariant produces a descriptive exception and creates no successful entity,
+Mark a zero-argument instance method with `@invariant`; every invariant runs
+after the resolved target state is applied and before anything is committed.
+A failed input check or invariant produces a descriptive exception and creates no successful entity,
 history, or command record.
 
 ### SQLite migration and configuration
@@ -387,7 +413,7 @@ credentials if a connection-like setting must be reported.
 ### Persistence semantics and limits
 
 For one successful command, FastLifecycle atomically records the entity
-snapshot and version, the append-only history record, and—when supplied—the
+snapshot and version, the append-only history record, and the
 idempotency command/result in one SQLite transaction. A key is scoped to an
 entity type and entity ID. Repeating the same flow with identical inputs
 returns the original result with `duplicate=True`; reusing the key for another

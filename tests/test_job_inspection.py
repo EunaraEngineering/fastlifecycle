@@ -19,8 +19,12 @@ class OrderState(State):
 class Order(Entity):
     state: OrderState = OrderState.NEW
 
-    @flow
+    @flow(is_creation=True)
     def receive(self) -> object:
+        return stay(outcome="received", jobs=(Job("a", "1", {}), Job("b", "1", {})))
+
+    @flow
+    def receive_more(self) -> object:
         return stay(outcome="received", jobs=(Job("a", "1", {}), Job("b", "1", {})))
 
 
@@ -68,7 +72,11 @@ def test_jobs_for_entity_is_bounded_and_links_each_history(tmp_path: Path) -> No
         ("two", "key"),
     ]:
         asyncio.run(
-            lifecycle.dispatch(Order.receive, entity_id=entity_id, idempotency_key=key)
+            lifecycle.dispatch(
+                Order.receive_more if key == "other" else Order.receive,
+                entity_id=entity_id,
+                idempotency_key=key,
+            )
         )
     history = lifecycle.history(Order, "one")
     entity_type = history[0].entity_type
