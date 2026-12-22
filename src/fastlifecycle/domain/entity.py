@@ -38,6 +38,10 @@ JobParams = ParamSpec("JobParams")
 JobReturn = TypeVar("JobReturn")
 
 
+class State(str, Enum):
+    """Base class for the states declared by an entity lifecycle."""
+
+
 @dataclass(frozen=True, slots=True)
 class FlowDecision:
     """The explicit business outcome produced by one accepted flow."""
@@ -263,6 +267,15 @@ class Entity:
         fields = _field_annotations(type(self))
         if "state" not in fields:
             raise TypeError(f"{type(self).__name__} must declare a state field.")
+        state_type = fields["state"]
+        if (
+            not isinstance(state_type, type)
+            or state_type is State
+            or not issubclass(state_type, State)
+        ):
+            raise TypeError(
+                f"{type(self).__name__}.state must be annotated with a State enum."
+            )
         unknown = set(values).difference(fields)
         if unknown:
             names = ", ".join(sorted(unknown))

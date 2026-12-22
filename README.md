@@ -69,12 +69,11 @@ SQLite as shown below. Schema migration is a deployment step: constructing a
 storage adapter or lifecycle does not create tables.
 
 ```python
-from enum import Enum
-
 from fastlifecycle import (
     Entity,
     FastLifecycle,
     LocalExecution,
+    State,
     stay,
     transition_to,
     flow,
@@ -82,7 +81,7 @@ from fastlifecycle import (
 from fastlifecycle.persistence.sqlite import SQLiteStorage
 
 
-class OrderState(str, Enum):
+class OrderState(State):
     PENDING = "pending"
     PAID = "paid"
     FULFILLING = "fulfilling"
@@ -119,6 +118,14 @@ result = await lifecycle.dispatch(
     payment_id="pay-456",
 )
 ```
+
+Each entity must annotate `state` with an enum derived from `State`. Define its
+possible values in that enum and use its members in flow source states and
+transition decisions. Strings and members of a different state enum are not
+accepted as flow states. This is a breaking change for entities that used raw
+strings or ordinary Python enums: derive the enum from `fastlifecycle.State`
+and keep existing string values to read previously persisted entity states.
+SQLite stores those values as strings.
 
 `result` includes the committed entity version, flow outcome, resolved state
 change, and handler result.
@@ -220,7 +227,7 @@ Use `@job` to define a handler and refer to it directly from a flow. Jobs
 and the runner remain experimental:
 
 ```python
-from fastlifecycle import Entity, job, stay, flow
+from fastlifecycle import Entity, State, job, stay, flow
 from fastlifecycle.execution.jobs import LocalJobRunner
 
 
@@ -229,8 +236,12 @@ async def notify_customer(order_id: str) -> None:
     print(f"Notify customer about {order_id}")
 
 
+class OrderState(State):
+    PENDING = "pending"
+
+
 class Order(Entity):
-    state: str = "pending"
+    state: OrderState = OrderState.PENDING
 
     @flow
     def confirm(self, order_id: str):

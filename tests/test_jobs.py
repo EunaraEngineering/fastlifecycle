@@ -13,6 +13,7 @@ from fastlifecycle import (
     Entity,
     FastLifecycle,
     SQLiteStorage,
+    State,
     flow,
     job,
     stay,
@@ -22,13 +23,17 @@ from fastlifecycle.domain.entity import Job
 from fastlifecycle.execution.jobs import JobContractError, LocalJobRunner
 
 
+class OrderState(State):
+    NEW = "new"
+
+
 @job(name="order.notify", version="1")
 async def notify_order(order: str, *, urgent: bool = False) -> str:
     return f"{order}:{urgent}"
 
 
 class DecoratedOrder(Entity):
-    state: str = "new"
+    state: OrderState = OrderState.NEW
 
     @flow
     def receive(self, order: str) -> object:
@@ -57,7 +62,7 @@ def list_job(values: list[int]) -> int:
 
 
 class PayloadOrder(Entity):
-    state: str = "new"
+    state: OrderState = OrderState.NEW
 
     @flow
     def tuple_payload(self) -> object:
@@ -69,7 +74,7 @@ class PayloadOrder(Entity):
 
 
 class Order(Entity):
-    state: str = "new"
+    state: OrderState = OrderState.NEW
 
     @flow
     def receive(self) -> object:
@@ -160,7 +165,7 @@ def test_competing_runners_claim_only_once(tmp_path: Path) -> None:
 
 def test_invalid_job_payload_does_not_commit(tmp_path: Path) -> None:
     class Invalid(Entity):
-        state: str = "new"
+        state: OrderState = OrderState.NEW
 
         @flow
         def receive(self) -> object:
@@ -352,7 +357,7 @@ def test_decorated_versions_and_default_identity(tmp_path: Path) -> None:
     storage.migrate()
 
     class VersionedOrder(Entity):
-        state: str = "new"
+        state: OrderState = OrderState.NEW
 
         @flow
         def receive(self) -> object:
@@ -397,7 +402,7 @@ def test_jobs_cannot_be_called_directly_but_can_be_enqueued_outside_flow(
     assert calls == []
 
     class Example(Entity):
-        state: str = "new"
+        state: OrderState = OrderState.NEW
 
         @flow
         def receive(self) -> object:

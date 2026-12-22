@@ -9,7 +9,7 @@ import sys
 import time
 from pathlib import Path
 
-from fastlifecycle import Entity, FastLifecycle, flow, job, stay
+from fastlifecycle import Entity, FastLifecycle, State, flow, job, stay
 from fastlifecycle.persistence.sqlite import SQLiteStorage
 
 
@@ -18,8 +18,12 @@ def notify(order: str) -> None:
     """Describe the handler contract used by the worker subprocesses."""
 
 
+class OrderState(State):
+    NEW = "new"
+
+
 class Order(Entity):
-    state: str = "new"
+    state: OrderState = OrderState.NEW
 
     @flow
     def receive(self) -> object:
