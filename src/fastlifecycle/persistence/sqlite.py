@@ -24,12 +24,13 @@ from fastlifecycle.domain.errors import (
     ConcurrentFlowError,
     IdempotencyConflictError,
     SchemaNotReadyError,
+    StorageError,
     UnsupportedSchemaError,
 )
 from fastlifecycle.domain.serialization import decode_json as _decode
 from fastlifecycle.domain.serialization import encode_json as _encode
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 
 def _timestamp() -> str:
@@ -401,6 +402,9 @@ class SQLiteStorage:
                         "created_at TEXT NOT NULL, duplicate INTEGER NOT NULL)"
                     )
                     version = 7
+                if version < 8:
+                    self._apply_v8(connection)
+                    version = 8
                 connection.execute("DELETE FROM fastlifecycle_schema_version")
                 connection.execute(
                     "INSERT INTO fastlifecycle_schema_version(version) VALUES (?)",
@@ -560,6 +564,37 @@ class SQLiteStorage:
             "PRIMARY KEY(job_id, number))"
         )
 
+    @staticmethod
+    def _apply_v8(connection: sqlite3.Connection) -> None:
+        """Convert current state to text while preserving validated snapshots."""
+        rows = connection.execute(
+            "SELECT entity_type, entity_id, state_json, data_json "
+            "FROM fastlifecycle_entities"
+        ).fetchall()
+        for row in rows:
+            try:
+                state = _decode(row["state_json"])
+                values = _decode(row["data_json"])
+                if not isinstance(state, str) or not isinstance(values, dict):
+                    raise ValueError("invalid state or snapshot")
+                if values.get("state") != state:
+                    raise ValueError("state does not match snapshot")
+            except (TypeError, ValueError) as error:
+                raise SchemaNotReadyError(
+                    "Cannot migrate SQLite entity "
+                    f"{row['entity_type']!r}/{row['entity_id']!r}: "
+                    "invalid or inconsistent state and snapshot."
+                ) from error
+        connection.execute(
+            "ALTER TABLE fastlifecycle_entities RENAME COLUMN state_json TO state"
+        )
+        for row in rows:
+            connection.execute(
+                "UPDATE fastlifecycle_entities SET state = ? "
+                "WHERE entity_type = ? AND entity_id = ?",
+                (_decode(row["state_json"]), row["entity_type"], row["entity_id"]),
+            )
+
     def attempts_for_job(
         self, *, job_id: int, after_number: int = 0, limit: int = 100
     ) -> list[AttemptRecord]:
@@ -682,16 +717,22 @@ class SQLiteStorage:
     def load(self, *, entity_type: str, entity_id: str) -> StoredEntity | None:
         with self._connect() as connection:
             row = connection.execute(
-                "SELECT data_json, version FROM fastlifecycle_entities "
+                "SELECT state, data_json, version FROM fastlifecycle_entities "
                 "WHERE entity_type = ? AND entity_id = ?",
                 (entity_type, entity_id),
             ).fetchone()
         if row is None:
             return None
+        values = _decode(str(row["data_json"]))
+        if not isinstance(values, dict) or values.get("state") != row["state"]:
+            raise StorageError(
+                f"Inconsistent state and snapshot for entity "
+                f"{entity_type!r}/{entity_id!r}."
+            )
         return StoredEntity(
             entity_id=entity_id,
             entity_type=entity_type,
-            values=_decode(str(row["data_json"])),
+            values=values,
             version=int(row["version"]),
         )
 
@@ -889,6 +930,13 @@ class SQLiteStorage:
         values_json = _encode(entity_values)
         source_json = _encode(source_state)
         target_json = _encode(target_state)
+        target_text = _decode(target_json)
+        snapshot = _decode(values_json)
+        if not isinstance(target_text, str) or snapshot.get("state") != target_text:
+            raise StorageError(
+                f"Inconsistent state and snapshot for entity "
+                f"{entity_type!r}/{entity_id!r}."
+            )
         encoded_jobs = [
             (job.name, job.definition_version, _encode(job.payload)) for job in jobs
         ]
@@ -924,13 +972,13 @@ class SQLiteStorage:
                 if row is None:
                     connection.execute(
                         "INSERT INTO fastlifecycle_entities("
-                        "entity_type, entity_id, state_json, data_json, "
+                        "entity_type, entity_id, state, data_json, "
                         "version, updated_at) "
                         "VALUES (?, ?, ?, ?, ?, ?)",
                         (
                             entity_type,
                             entity_id,
-                            target_json,
+                            target_text,
                             values_json,
                             version,
                             now,
@@ -938,12 +986,12 @@ class SQLiteStorage:
                     )
                 else:
                     connection.execute(
-                        "UPDATE fastlifecycle_entities SET state_json = ?, "
+                        "UPDATE fastlifecycle_entities SET state = ?, "
                         "data_json = ?, version = ?, updated_at = ? "
                         "WHERE entity_type = ? AND entity_id = ? "
                         "AND version = ?",
                         (
-                            target_json,
+                            target_text,
                             values_json,
                             version,
                             now,
