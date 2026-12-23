@@ -116,6 +116,12 @@ def test_migrate_v4_preserves_legacy_running_count_and_lease(tmp_path: Path) -> 
         connection.execute("DROP TABLE fastlifecycle_processes")
         connection.execute("DROP TABLE fastlifecycle_job_attempts")
         connection.execute("ALTER TABLE fastlifecycle_jobs DROP COLUMN legacy_attempts")
+        connection.execute(
+            "ALTER TABLE fastlifecycle_entities RENAME COLUMN state TO state_json"
+        )
+        connection.execute(
+            "UPDATE fastlifecycle_entities SET state_json = json_quote(state_json)"
+        )
         connection.execute("UPDATE fastlifecycle_schema_version SET version = 4")
         connection.execute(
             "UPDATE fastlifecycle_jobs SET status='running', attempts=3, "
@@ -195,6 +201,12 @@ def test_failed_migration_rolls_back_schema(tmp_path: Path) -> None:
     with sqlite3.connect(storage.path) as connection:
         connection.execute("DROP TABLE fastlifecycle_job_attempts")
         connection.execute("ALTER TABLE fastlifecycle_jobs DROP COLUMN legacy_attempts")
+        connection.execute(
+            "ALTER TABLE fastlifecycle_entities RENAME COLUMN state TO state_json"
+        )
+        connection.execute(
+            "UPDATE fastlifecycle_entities SET state_json = json_quote(state_json)"
+        )
         connection.execute("UPDATE fastlifecycle_schema_version SET version = 4")
         connection.execute("CREATE TABLE fastlifecycle_job_attempts (unexpected TEXT)")
     with pytest.raises(sqlite3.OperationalError, match="already exists"):

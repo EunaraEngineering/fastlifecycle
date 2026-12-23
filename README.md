@@ -391,6 +391,21 @@ after the resolved target state is applied and before anything is committed.
 A failed input check or invariant produces a descriptive exception and creates no successful entity,
 history, or command record.
 
+### SQLite entity snapshots
+
+`fastlifecycle_entities.state` stores the current state as plain text for SQL
+queries. `data_json` retains the complete entity snapshot, including `state`.
+Both are written in the same transaction from the resolved flow decision. Reads
+reject inconsistent copies instead of silently choosing one. The snapshot is
+current, not a historical snapshot of every entity version. History and command
+state values remain JSON-encoded.
+
+Schema version 8 migrates the previous `state_json` column to `state` and
+checks that the old value matches the snapshot. If either is invalid or they
+disagree, the entire migration rolls back and requires data repair. Stop old
+application and worker processes before migrating. This SQL column rename is a
+breaking change for direct database consumers; update their queries.
+
 ### SQLite migration and configuration
 
 Run the same explicit migration outside application startup with:

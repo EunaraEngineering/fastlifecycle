@@ -566,9 +566,9 @@ def test_state_enum_survives_sqlite_reload(tmp_path: Path) -> None:
     assert version == 1
     with sqlite3.connect(path) as connection:
         assert connection.execute(
-            "SELECT state_json FROM fastlifecycle_entities WHERE entity_id = ?",
+            "SELECT state FROM fastlifecycle_entities WHERE entity_id = ?",
             ("one",),
-        ).fetchone() == ('"cancelled"',)
+        ).fetchone() == ("cancelled",)
 
 
 def test_nested_flow_call_cannot_bypass_dispatch(lifecycle: FastLifecycle) -> None:
@@ -709,3 +709,175 @@ def test_migration_validation_and_forward_compatibility(tmp_path: Path) -> None:
         storage.check_compatible()
     with pytest.raises(Exception, match="newer"):
         storage.migrate()
+
+
+def _downgrade_entity_state_to_v7(path: Path) -> None:
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            "ALTER TABLE fastlifecycle_entities RENAME COLUMN state TO state_json"
+        )
+        connection.execute(
+            "UPDATE fastlifecycle_entities SET state_json = json_quote(state_json)"
+        )
+        connection.execute("UPDATE fastlifecycle_schema_version SET version = 7")
+
+
+def test_migrate_v7_state_preserves_snapshot_and_history(tmp_path: Path) -> None:
+    path = tmp_path / "old.db"
+    storage = SQLiteStorage(path)
+    storage.migrate()
+    lifecycle = FastLifecycle(storage)
+    run(
+        lifecycle.dispatch(
+            RefreshableInvoice.create, entity_id="one", idempotency_key="c"
+        )
+    )
+    _downgrade_entity_state_to_v7(path)
+
+    storage.migrate()
+    storage.migrate()
+    with sqlite3.connect(path) as connection:
+        state, snapshot, version = connection.execute(
+            "SELECT state, data_json, version FROM fastlifecycle_entities"
+        ).fetchone()
+        assert (state, version) == ("draft", 1)
+        assert '"state":"draft"' in snapshot
+    restored = lifecycle.get(RefreshableInvoice, "one")
+    assert restored is not None
+    assert restored[0].state is State.DRAFT
+    assert len(lifecycle.history(RefreshableInvoice, "one")) == 1
+    run(
+        lifecycle.dispatch(
+            RefreshableInvoice.receive_message,
+            entity_id="one",
+            idempotency_key="n",
+            note="ok",
+        )
+    )
+    with sqlite3.connect(path) as connection:
+        assert connection.execute(
+            "SELECT state, json_extract(data_json, '$.state'), version "
+            "FROM fastlifecycle_entities"
+        ).fetchone() == ("draft", "draft", 2)
+
+
+@pytest.mark.parametrize(
+    "stored_state,snapshot",
+    [
+        ('"approved"', '{"state":"draft"}'),
+        ("not-json", '{"state":"draft"}'),
+        ("42", '{"state":42}'),
+        ('"draft"', "[]"),
+    ],
+)
+def test_v7_state_migration_rejects_invalid_data_and_rolls_back(
+    tmp_path: Path, stored_state: str, snapshot: str
+) -> None:
+    path = tmp_path / "invalid.db"
+    storage = SQLiteStorage(path)
+    storage.migrate()
+    run(
+        FastLifecycle(storage).dispatch(
+            RefreshableInvoice.create, entity_id="one", idempotency_key="c"
+        )
+    )
+    _downgrade_entity_state_to_v7(path)
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            "UPDATE fastlifecycle_entities SET state_json=?, data_json=?",
+            (stored_state, snapshot),
+        )
+    with pytest.raises(SchemaNotReadyError, match="invalid or inconsistent"):
+        storage.migrate()
+    with sqlite3.connect(path) as connection:
+        assert connection.execute(
+            "SELECT version FROM fastlifecycle_schema_version"
+        ).fetchone() == (7,)
+        assert connection.execute(
+            "SELECT state_json, data_json FROM fastlifecycle_entities"
+        ).fetchone() == (stored_state, snapshot)
+
+
+def test_inconsistent_state_is_detected_on_read(tmp_path: Path) -> None:
+    from fastlifecycle.domain.errors import StorageError
+
+    path = tmp_path / "inconsistent.db"
+    storage = SQLiteStorage(path)
+    storage.migrate()
+    lifecycle = FastLifecycle(storage)
+    run(
+        lifecycle.dispatch(
+            RefreshableInvoice.create, entity_id="one", idempotency_key="c"
+        )
+    )
+    with sqlite3.connect(path) as connection:
+        connection.execute("UPDATE fastlifecycle_entities SET state = 'other'")
+    with pytest.raises(StorageError, match="Inconsistent state and snapshot"):
+        lifecycle.get(RefreshableInvoice, "one")
+
+
+def test_state_text_tracks_transition_and_duplicate(tmp_path: Path) -> None:
+    class Purchase(Entity):
+        state: State = State.DRAFT
+        amount: int = 5
+
+        @flow(is_creation=True)
+        def create(self) -> object:
+            return stay(outcome="created")
+
+        @flow(from_states=(State.DRAFT,))
+        def cancel(self) -> object:
+            return transition_to(State.CANCELLED, outcome="cancelled")
+
+    path = tmp_path / "transition.db"
+    storage = SQLiteStorage(path)
+    storage.migrate()
+    lifecycle = FastLifecycle(storage)
+    run(lifecycle.dispatch(Purchase.create, entity_id="one", idempotency_key="c"))
+    first = run(
+        lifecycle.dispatch(Purchase.cancel, entity_id="one", idempotency_key="x")
+    )
+    repeated = run(
+        lifecycle.dispatch(Purchase.cancel, entity_id="one", idempotency_key="x")
+    )
+    assert first.version == repeated.version == 2
+    assert repeated.duplicate
+    with sqlite3.connect(path) as connection:
+        assert connection.execute(
+            "SELECT state, json_extract(data_json, '$.state'), "
+            "json_extract(data_json, '$.amount'), version FROM fastlifecycle_entities"
+        ).fetchone() == ("cancelled", "cancelled", 5, 2)
+    assert len(lifecycle.history(Purchase, "one")) == 2
+
+
+def test_commit_rejects_snapshot_with_different_state(tmp_path: Path) -> None:
+    from fastlifecycle.domain.errors import StorageError
+
+    storage = SQLiteStorage(tmp_path / "commit.db")
+    storage.migrate()
+    with pytest.raises(StorageError, match="Inconsistent state and snapshot"):
+        storage.commit(
+            entity_type="Order",
+            entity_id="one",
+            trigger="create",
+            outcome="created",
+            source_state=None,
+            target_state="draft",
+            state_changed=True,
+            expected_version=0,
+            entity_values={"state": "cancelled"},
+            inputs={},
+            result=None,
+            idempotency_key="c",
+            jobs=(),
+        )
+    with sqlite3.connect(storage.path) as connection:
+        assert connection.execute(
+            "SELECT count(*) FROM fastlifecycle_entities"
+        ).fetchone() == (0,)
+        assert connection.execute(
+            "SELECT count(*) FROM fastlifecycle_history"
+        ).fetchone() == (0,)
+        assert connection.execute(
+            "SELECT count(*) FROM fastlifecycle_commands"
+        ).fetchone() == (0,)
