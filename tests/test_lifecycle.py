@@ -713,6 +713,16 @@ def test_migration_validation_and_forward_compatibility(tmp_path: Path) -> None:
 
 def _downgrade_entity_state_to_v7(path: Path) -> None:
     with sqlite3.connect(path) as connection:
+        connection.executescript(
+            """
+            DROP TABLE fastlifecycle_flow_dags;
+            DROP INDEX fastlifecycle_flow_dag_queue_idx;
+            ALTER TABLE fastlifecycle_flow_queue DROP COLUMN dag_version;
+            ALTER TABLE fastlifecycle_flow_queue DROP COLUMN expected_version;
+            DROP TABLE fastlifecycle_process_resolutions;
+            ALTER TABLE fastlifecycle_processes DROP COLUMN recovery_policy;
+            """
+        )
         connection.execute(
             "ALTER TABLE fastlifecycle_entities RENAME COLUMN state TO state_json"
         )

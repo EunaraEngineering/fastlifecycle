@@ -107,6 +107,8 @@ def test_claim_before_start_and_expired_start_do_not_create_attempt(
 def test_migrate_v4_preserves_legacy_running_count_and_lease(tmp_path: Path) -> None:
     storage = setup_job(tmp_path / "jobs.db")
     with sqlite3.connect(storage.path) as connection:
+        connection.execute("DROP TABLE fastlifecycle_flow_dags")
+        connection.execute("DROP TABLE fastlifecycle_process_resolutions")
         connection.execute("DROP TABLE fastlifecycle_flow_invocations")
         connection.execute("DROP TABLE fastlifecycle_flow_resolutions")
         connection.execute("DROP TABLE fastlifecycle_flow_queue")

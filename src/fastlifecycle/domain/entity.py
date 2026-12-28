@@ -6,12 +6,14 @@ import inspect
 import types
 from collections.abc import Awaitable, Callable, Sequence
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
+from threading import Lock
 from typing import (
     Any,
     ClassVar,
     Generic,
+    Literal,
     NoReturn,
     ParamSpec,
     TypeVar,
@@ -19,8 +21,10 @@ from typing import (
     get_args,
     get_origin,
     get_type_hints,
+    is_typeddict,
     overload,
 )
+from weakref import WeakValueDictionary
 
 from .errors import (
     DirectJobExecutionError,
@@ -35,6 +39,22 @@ EntityType = TypeVar("EntityType", bound="Entity")
 JobParams = ParamSpec("JobParams")
 JobReturn = TypeVar("JobReturn")
 
+_definition_lock = Lock()
+_job_definitions: WeakValueDictionary[int, JobDefinition[..., Any]] = (
+    WeakValueDictionary()
+)
+_flow_definitions: WeakValueDictionary[int, Flow] = WeakValueDictionary()
+
+
+def _loaded_jobs() -> list[JobDefinition[..., Any]]:
+    with _definition_lock:
+        return list(_job_definitions.values())
+
+
+def _loaded_flows() -> list[Flow]:
+    with _definition_lock:
+        return list(_flow_definitions.values())
+
 
 class State(str, Enum):
     """Base class for the states declared by an entity lifecycle."""
@@ -48,6 +68,7 @@ class FlowDecision:
     result: Any = None
     target_state: object | None = None
     jobs: tuple[Job, ...] = ()
+    changes: dict[str, object] = field(default_factory=dict)
 
     @property
     def state_changed(self) -> bool:
@@ -85,6 +106,9 @@ class JobDefinition(Generic[JobParams, JobReturn]):
                 raise TypeError(
                     "Job handlers cannot have positional-only or *args parameters."
                 )
+
+        with _definition_lock:
+            _job_definitions[id(self)] = self
 
     def __call__(self, *args: JobParams.args, **kwargs: JobParams.kwargs) -> NoReturn:
         raise DirectJobExecutionError(
@@ -164,18 +188,32 @@ def transition_to(
     outcome: str,
     result: Any = None,
     jobs: tuple[Job, ...] = (),
+    changes: dict[str, object] | None = None,
 ) -> FlowDecision:
     """Return a decision that moves the entity to ``target_state``."""
     return FlowDecision(
-        outcome=outcome, result=result, target_state=target_state, jobs=jobs
+        outcome=outcome,
+        result=result,
+        target_state=target_state,
+        jobs=jobs,
+        changes=dict(changes or {}),
     )
 
 
 def stay(
-    *, outcome: str, result: Any = None, jobs: tuple[Job, ...] = ()
+    *,
+    outcome: str,
+    result: Any = None,
+    jobs: tuple[Job, ...] = (),
+    changes: dict[str, object] | None = None,
 ) -> FlowDecision:
     """Return an accepted flow decision that leaves the state unchanged."""
-    return FlowDecision(outcome=outcome, result=result, jobs=jobs)
+    return FlowDecision(
+        outcome=outcome,
+        result=result,
+        jobs=jobs,
+        changes=dict(changes or {}),
+    )
 
 
 def _type_name(annotation: object) -> str:
@@ -191,6 +229,20 @@ def _matches_type(value: object, annotation: object) -> bool:
     origin = get_origin(annotation)
     if origin in (Union, types.UnionType):
         return any(_matches_type(value, option) for option in get_args(annotation))
+    if origin is Literal:
+        return any(
+            type(value) is type(option) and value == option
+            for option in get_args(annotation)
+        )
+    if is_typeddict(annotation):
+        if not isinstance(value, dict):
+            return False
+        hints = get_type_hints(annotation)
+        required: frozenset[str] = getattr(annotation, "__required_keys__", frozenset())
+        return required <= value.keys() and all(
+            name in hints and _matches_type(item, hints[name])
+            for name, item in value.items()
+        )
     if origin is list:
         return isinstance(value, list) and all(
             _matches_type(item, get_args(annotation)[0]) for item in value
@@ -328,6 +380,7 @@ class Flow:
         *,
         from_states: Sequence[State] | None = None,
         is_creation: bool = False,
+        version: str = "1",
     ) -> None:
         if is_creation and from_states:
             raise ValueError("A creation flow cannot specify from_states.")
@@ -335,6 +388,9 @@ class Flow:
         self.name = function.__name__
         self.sources = tuple(from_states or ())
         self.is_creation = is_creation
+        if not isinstance(version, str) or not version:
+            raise ValueError("Flow version must be a non-empty string.")
+        self.definition_version = version
         self.owner: type[Entity] | None = None
         self.signature = inspect.signature(function)
         self.input_hints = get_type_hints(function)
@@ -342,6 +398,8 @@ class Flow:
     def __set_name__(self, owner: type[Entity], name: str) -> None:
         self.owner = owner
         self.name = name
+        with _definition_lock:
+            _flow_definitions[id(self)] = self
 
     @overload
     def __get__(self, instance: None, owner: type[Entity]) -> Flow: ...
@@ -402,6 +460,7 @@ def flow(
     *,
     from_states: Sequence[State] | None = None,
     is_creation: bool = False,
+    version: str = "1",
 ) -> Callable[[Callable[..., object]], Flow]:
     """Declare a publicly dispatchable lifecycle flow."""
 
@@ -411,11 +470,14 @@ def flow(
     *,
     from_states: Sequence[State] | None = None,
     is_creation: bool = False,
+    version: str = "1",
 ) -> Flow | Callable[[Callable[..., object]], Flow]:
     """Declare a publicly dispatchable lifecycle flow."""
 
     def decorate(decorated: Callable[..., object]) -> Flow:
-        return Flow(decorated, from_states=from_states, is_creation=is_creation)
+        return Flow(
+            decorated, from_states=from_states, is_creation=is_creation, version=version
+        )
 
     return decorate if function is None else decorate(function)
 

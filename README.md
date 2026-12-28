@@ -24,8 +24,8 @@ documentation, and progressive adoption in existing Python applications.
 FastLifecycle 0.1.0 provides the SQLite/local MVP: typed entities,
 public flows with resolved outcomes and invariants, explicit SQLite schema
 migrations, optimistic versions, append-only transition history, and command
-idempotency. An experimental standalone SQLite process scheduler and a separate
-flow-derived job prototype are available; PostgreSQL, production workers,
+idempotency. SQLite supports experimental queued DAG flows, standalone process
+scheduling, and flow-derived jobs. PostgreSQL, production workers,
 outbox delivery, and guaranteed recovery of external effects are not part of
 this release.
 
@@ -58,8 +58,8 @@ pending ──confirm_payment──▶ paid ──begin_fulfillment──▶ ful
 ```
 
 The entity lifecycle can contain cycles. Job dependency graphs are a separate
-concern. The standalone scheduler described below is independent of entities;
-the experimental flow-derived runner does not model job dependencies.
+concern. A flow can declare a queued DAG when its jobs need inspection and
+recovery. The scheduler can also run processes independently of entities.
 
 ## Quickstart
 
@@ -216,20 +216,175 @@ are not automatically retried in this version.
 Jobs, dependency edges and attempt history are stored in the
 `fastlifecycle_process*` SQLite tables. Workers atomically claim ready jobs,
 renew their leases while running, and fence settlement with a per-attempt token.
-Expired leases are reclaimed and their prior attempts marked abandoned. A
-worker that loses its lease raises `LeaseLostError`; a service using `run()`
+Expired leases are reclaimed and their prior attempts marked abandoned. A worker
+that loses its lease raises `LeaseLostError`; a service using `run()`
 should supervise and restart it. Synchronous handlers run in a separate thread
 pool from storage coordination. Async handlers must not block the event loop;
 CPU-heavy code may still delay coordination and should be isolated by the
 application. Cancellation cannot forcibly stop a running thread or undo an
 external effect.
 
+A process execution's `await execution.jobs()` returns a consistent snapshot of
+its jobs, dependency ordinals, results, errors, and recorded attempts. A `None`
+result is distinguishable from an unfinished job through its status.
+
 Lease expiry or a crash can cause the same handler and external effect to run
 more than once. Protect effects with application-level idempotency, using stable
 identifiers included in job inputs where needed. SQLite is the only backend;
 the multi-process tests exercise local coordination and crash recovery, not a
-production distributed deployment. Process scheduling is not yet integrated
-atomically with entity transitions. Do not put secrets in payloads or errors.
+production distributed deployment. Do not put secrets in payloads or errors.
+
+For processes where an interrupted job must not be retried automatically,
+pass `recovery_policy="manual"` to `schedule`. Once a worker checks an expired
+lease, the job and process become uncertain and no new jobs in that process
+are claimed. After verifying that the original executor stopped and reconciling
+its external effects, an operator can call `await execution.resolve_uncertain`
+with the job ID, an actor, a reason, and either `action="retry"` or
+`action="result", result=...`. This records the resolution in SQLite. A lease
+cannot prove that an executor stopped: the operator must verify this before
+resolving. This policy does not integrate processes with entity flows.
+
+### Queued DAG flows
+
+Declare the return type as `FlowPlan` and return a job composition with its
+initial input. Run `FastLifecycle.serve()` as the entry point of a service that
+can execute flows. The service discovers imported flow and job definitions,
+starts its coordinator and workers, and polls the SQLite queue for commands.
+`dispatch()` submits a command to that queue and waits for its final decision.
+Only the terminal job returns a `FlowDecision`.
+
+```python
+import asyncio
+
+from fastlifecycle import (
+    Entity,
+    FastLifecycle,
+    FlowDecision,
+    FlowPlan,
+    SQLiteStorage,
+    State,
+    flow,
+    job,
+    parallel,
+    sequence,
+    transition_to,
+)
+
+
+class Status(State):
+    NEW = "new"
+    READY = "ready"
+
+
+@job
+async def check_payment(order_id: str) -> bool:
+    return bool(order_id)
+
+
+@job
+def check_stock(order_id: str) -> int:
+    return 3
+
+
+@job
+def adapt_checks(values: list[bool | int]) -> dict[str, int]:
+    paid, stock = values
+    return {"available": int(stock) if paid else 0}
+
+
+@job
+def conclude(values: dict[str, int]) -> FlowDecision:
+    return transition_to(
+        Status.READY,
+        outcome="checked",
+        changes={"available": values["available"]},
+    )
+
+
+class Order(Entity):
+    state: Status = Status.NEW
+    available: int = 0
+
+    @flow(is_creation=True)
+    def create(self) -> FlowPlan:
+        return FlowPlan(
+            sequence(parallel(check_payment, check_stock), adapt_checks, conclude),
+            self.entity_id,
+        )
+
+
+async def main() -> None:
+    storage = SQLiteStorage("orders.db")
+    storage.migrate()
+    service = FastLifecycle(storage)
+    serving = asyncio.create_task(service.serve())
+    client = FastLifecycle(storage)
+    try:
+        result = await client.dispatch(
+            Order.create,
+            entity_id="order-1",
+            idempotency_key="create",
+        )
+        print(result.outcome, result.target_state)
+    finally:
+        await service.aclose()
+        await serving
+
+
+asyncio.run(main())
+```
+
+- Import the modules that define the entities and jobs on each application
+  instance and point them at the **same SQLite database file**. Instances can
+  claim declarations for different entities concurrently, and workers can run
+  independent branches concurrently. For one entity, both queued DAG flows
+  and ordinary dispatches share the same database acceptance order. The
+  runtime never imports modules based on database contents.
+- The example runs the service and a submitting client in the same event
+  loop. In a dedicated process, import the application definitions and run
+  `asyncio.run(FastLifecycle(storage).serve())` against the migrated database.
+  This blocks while the service waits for work and resumes commands already
+  in the queue. Applications embedding the service as a task can call
+  `await service.aclose()` to stop claiming work and let active attempts
+  settle before awaiting the service task. A DAG command submitted while
+  there is no compatible service stays queued until one processes it.
+- To submit without waiting, call `await lifecycle.start(...)` and save the
+  returned command ID. Reopen it with `lifecycle.get_execution(command_id)`
+  and inspect its `status()` or linked `process()`. The process exposes its
+  dependencies, jobs, results, attempts, and resolutions through `jobs()`.
+  SQLite's `flows_for_entity()` exposes the command's `dag_process_id`.
+  Reusing the same entity and idempotency key requires the same flow version,
+  inputs, and expected version.
+- Each job takes one JSON-compatible input. `sequence` passes the previous
+  result and `parallel` produces a list in declaration order. When a consumer
+  needs another shape, declare an adapter job. Use Python type annotations for
+  input and output contracts. Workers validate actual values at runtime and
+  check that results survive JSON serialization. Branches cannot return
+  decisions; the DAG must end in one job that returns `transition_to` or
+  `stay` with an optional `changes` mapping of non-state entity fields.
+- A successful DAG's stored decision can be finalized by another coordinator
+  after a restart. The entity fields, version, transition history, and command
+  completion commit together. Keep invariants deterministic and free of
+  external effects since competing or restarted coordinators can evaluate
+  them more than once. Keep compatible definitions available while their work
+  is outstanding. Set `@flow(version=...)` and `@job(version=...)` for
+  incompatible changes. Flow declarations compute the plan and input without
+  mutating the entity.
+- A failed job stops new claims for that DAG. The entity's queue stays blocked
+  until running siblings finish or their uncertain results are resolved.
+  A linked job with an expired lease requires manual resolution as described
+  above, with its job definition imported to validate a verified result.
+  For the terminal job, provide a `FlowDecision` as the verified result. A
+  failed DAG can accept verified results for uncertain siblings to finish
+  draining, and its entity change is discarded. Committed job results are
+  reused on recovery. If the coordinator stops during the declaration before
+  linking any process, use `resolve_interrupted_flow` only after confirming it
+  stopped and reconciling its effects. SQLite cannot undo an external effect.
+
+For applications that need to own worker lifetimes or select exact versions per
+submission, an explicit `FlowCoordinator` and `Scheduler` can still be wired
+into `FastLifecycle(storage, flow_coordinator=...)`. This uses the explicit
+registrations and worker loops supplied by the application.
 
 ### Experimental derived jobs
 
@@ -408,6 +563,10 @@ breaking change for direct database consumers; update their queries.
 
 ### SQLite migration and configuration
 
+Schema version 9 adds the link between queued flow commands and processes, the
+process recovery policy, and audited job resolutions. Existing standalone
+processes keep their retry policy.
+
 Run the same explicit migration outside application startup with:
 
 ```bash
@@ -443,11 +602,12 @@ commands and repeated submissions, are queryable in `fastlifecycle_flow_queue`
 and `fastlifecycle_flow_invocations`; `storage.flows_for_entity(...)` provides
 queue records by fully qualified entity type and ID. Validation rejected before
 enqueue and conflicting keys are not recorded as submissions.
-Queue records include the submitter hostname, process ID and owner token for
-investigation. Process IDs can be reused and these fields alone do not prove
+Queue records include a hostname, process ID and owner token for
+investigation. A queued DAG flow records its claimant when it starts. Process IDs can be reused and these fields alone do not prove
 that an executor has stopped.
 
-The dispatching task executes its own command; there is no autonomous worker.
+For a queued DAG flow, `dispatch` waits for the runtime to finish. For an
+ordinary flow, the dispatching task executes its own command.
 If the task or process disappears before completion, its pending or running
 record blocks later commands for that entity. An exception or cancellation
 after the handler starts is recorded as `uncertain`, because external effects
@@ -468,9 +628,10 @@ resolution reasons may contain sensitive information.
 
 The queue does not intercept arbitrary external work or guarantee that a
 provider operation has completed when a handler returns. External effects
-require application-level idempotency and reconciliation. A process crash
-after the entity commit but before queue settlement can leave a completed
-command blocked until manual resolution.
+require application-level idempotency and reconciliation. For ordinary
+`dispatch`, a crash after the entity commit but before queue settlement can
+leave a completed command blocked until manual resolution. A queued DAG flow
+commits its queue completion with its entity change.
 
 All records are regular `fastlifecycle_*` SQLite tables, so they remain
 queryable with ordinary SQL. SQLite is intended for a single local application
@@ -539,9 +700,9 @@ The package publishes its typing metadata through `py.typed`.
 
 ## Roadmap
 
-1. Extend the SQLite per-entity queue with supervised execution and recovery.
-   Research registering external-effect intent and outcome, provider
-   idempotency, and reconciliation; see the
+1. Extend queued DAG flows with conditional paths and operational supervision.
+   Research recording external-effect intent and outcome, provider
+   idempotency, and reconciliation. See the
    [implementation roadmap](docs/implementation-roadmap.md).
 2. Add PostgreSQL only after proving the same entity-centric transactional
    model against a real backend.
