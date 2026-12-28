@@ -117,7 +117,14 @@ class Order(Entity):
     def update(self, quantity: int, kind: str = "keep") -> FlowPlan:
         plans: dict[str, Executable] = {
             "keep": keep,
-            "fail": sequence(parallel(fail, increment), adapt, finish),
+            "fail": sequence(
+                parallel(
+                    sequence(fail, increment, double),
+                    sequence(increment, double, increment),
+                ),
+                adapt,
+                finish,
+            ),
             "contract": sequence(increment, finish),
             "output": sequence(invalid_output, keep),
             "serialization": sequence(nonserializable, keep),
@@ -358,8 +365,69 @@ def test_interrupted_linked_job_blocks_until_resolved(
     asyncio.run(check())
 
 
-@pytest.mark.parametrize("expires", [True, False])
-def test_failed_dag_waits_for_parallel_sibling(tmp_path: Path, expires: bool) -> None:
+def test_independent_branch_starts_after_failure(tmp_path: Path) -> None:
+    async def check() -> None:
+        path = tmp_path / "flow.db"
+        database(path)
+        lifecycle, scheduler, coordinator = setup(path)
+        await create(lifecycle)
+        execution = coordinator.get_execution(await submit(coordinator, "fail"))
+        assert await coordinator.run_one()
+        assert await Worker(scheduler).run_one()
+        process = await execution.process()
+        assert process is not None
+        assert (await process.status())[0] == "draining"
+        assert [item.status for item in await process.jobs()] == [
+            "failed",
+            "blocked",
+            "blocked",
+            "pending",
+            "pending",
+            "pending",
+            "blocked",
+            "blocked",
+        ]
+
+        _, restarted_scheduler, restarted = setup(path)
+        assert await submit(restarted, "fail") == execution.id
+        following = restarted.get_execution(await submit(restarted, "keep"))
+        worker = Worker(restarted_scheduler)
+        for _ in range(2):
+            assert (await following.status())[0] == "pending"
+            assert (await execution.status())[0] == "draining"
+            advanced, worked = await asyncio.gather(
+                restarted.run_one(), worker.run_one()
+            )
+            assert not advanced
+            assert worked
+        assert not await restarted.run_one()
+        assert await worker.run_one()
+        assert not await worker.run_one()
+        jobs = await process.jobs()
+        assert [(item.status, item.result) for item in jobs[3:6]] == [
+            ("succeeded", 6),
+            ("succeeded", 12),
+            ("succeeded", 13),
+        ]
+        assert [len(item.attempts) for item in jobs] == [1, 0, 0, 1, 1, 1, 0, 0]
+        assert (await process.status())[0] == "failed"
+        assert await restarted.run_one()
+        assert await following.process() is not None
+        with pytest.raises(FlowError, match="known failure"):
+            await execution.wait()
+        snapshot = lifecycle.get(Order, "order")
+        assert snapshot is not None
+        entity, version = snapshot
+        assert (entity.state, version) == (Status.READY, 1)
+        assert len(lifecycle.history(Order, "order")) == 1
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("resolution", [None, "result", "retry"])
+def test_failed_dag_waits_for_parallel_sibling(
+    tmp_path: Path, resolution: str | None
+) -> None:
     async def check() -> None:
         path = tmp_path / "flow.db"
         database(path)
@@ -370,25 +438,33 @@ def test_failed_dag_waits_for_parallel_sibling(tmp_path: Path, expires: bool) ->
         process = await execution.process()
         assert process is not None
         claim = scheduler._storage.claim(
-            {(increment.name, increment.definition_version)}, 0.05 if expires else 5
+            {(increment.name, increment.definition_version)},
+            0.05 if resolution is not None else 5,
         )
         assert claim is not None
-        assert await Worker(scheduler).run_one()
+        worker = Worker(scheduler)
+        assert await worker.run_one()
         assert (await execution.status())[0] == "draining"
         assert not await coordinator.run_one()
-        if expires:
+        if resolution is not None:
             await asyncio.sleep(0.07)
             assert not await coordinator.run_one()
-            assert (await process.jobs())[1].status == "uncertain"
+            assert not await worker.run_one()
+            assert (await process.jobs())[3].status == "uncertain"
             await process.resolve_uncertain(
                 claim.id,
                 actor="oncall",
                 reason="worker stopped",
-                action="result",
-                result=6,
+                action=resolution,
+                result=6 if resolution == "result" else None,
             )
+            if resolution == "retry":
+                assert await worker.run_one()
         else:
             assert scheduler._storage.settle(claim, 6, None)
+        assert await worker.run_one()
+        assert await worker.run_one()
+        assert not await worker.run_one()
         await coordinator.run_one()
         with pytest.raises(FlowError, match="known failure"):
             await execution.wait()

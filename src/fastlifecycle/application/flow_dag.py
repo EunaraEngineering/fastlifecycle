@@ -58,7 +58,7 @@ class FlowExecution:
         status = str(row["status"])
         if status == "running" and row["dag_status"] == "uncertain":
             return "uncertain", "A process job needs manual resolution."
-        if status == "running" and row["dag_status"] == "failed":
+        if status == "running" and row["dag_status"] in {"draining", "failed"}:
             return "draining", row["dag_error"]
         return status, row["error"]
 
