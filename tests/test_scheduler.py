@@ -4,7 +4,7 @@ import asyncio
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, TypedDict
 
 import pytest
 
@@ -17,6 +17,8 @@ from fastlifecycle import (
     parallel,
     sequence,
 )
+from fastlifecycle.domain.entity import JobDefinition
+from fastlifecycle.execution.process import Group
 from fastlifecycle.persistence.sqlite import SQLiteStorage
 
 
@@ -148,6 +150,66 @@ def test_failure_and_serialization_failure(tmp_path: Path) -> None:
         assert await worker.run_one()
         with pytest.raises(ProcessFailedError, match="JSON"):
             await invalid.wait()
+
+    asyncio.run(check())
+
+
+def test_sequence_rejects_disjoint_annotations_before_scheduling(
+    tmp_path: Path,
+) -> None:
+    class Count(TypedDict):
+        value: int
+
+    @job
+    async def maybe_count(value: int) -> int | None:
+        return value if value >= 0 else None
+
+    @job
+    def label(value: Literal["positive", "negative"]) -> str:
+        return value
+
+    @job
+    def read_count(value: Count) -> int:
+        return value["value"]
+
+    async def check() -> None:
+        path = tmp_path / "jobs.db"
+        scheduler = setup(path)
+        scheduler.register(maybe_count, label, read_count)
+        checks: list[tuple[JobDefinition[..., Any], str]] = [
+            (label, "Literal"),
+            (read_count, "Count"),
+        ]
+        for consumer, expected in checks:
+            invalid: Group[Any, Any] = Group(
+                "sequence", (increment, increment, sequence(maybe_count), consumer)
+            )
+            with pytest.raises(
+                TypeError,
+                match=rf"maybe_count.*returns int \| None.*{consumer.name}"
+                rf".*expects .*{expected}",
+            ):
+                await scheduler.schedule(invalid, input=1)
+        with sqlite3.connect(path) as db:
+            assert db.execute(
+                "SELECT COUNT(*) FROM fastlifecycle_processes"
+            ).fetchone() == (0,)
+
+        compatible_values: Group[Any, Any] = Group("sequence", (maybe_count, increment))
+        execution = await scheduler.schedule(compatible_values, input=-1)
+        worker = Worker(scheduler)
+        assert await worker.run_one()
+        assert await worker.run_one()
+        with pytest.raises(ProcessFailedError, match="Invalid value for job argument"):
+            await execution.wait()
+        assert [entry.status for entry in await execution.jobs()] == [
+            "succeeded",
+            "failed",
+        ]
+        accepted = await scheduler.schedule(compatible_values, input=1)
+        assert await worker.run_one()
+        assert await worker.run_one()
+        assert await accepted.wait() == 2
 
     asyncio.run(check())
 

@@ -207,11 +207,26 @@ asyncio.run(main())
 the same input and returns a JSON list of results in declaration order. Both
 can be nested, and a job itself can be scheduled. Handlers accept one positional
 input and must accept its JSON representation; inputs and results must be
-JSON-compatible. The scheduler validates root inputs before scheduling and
-validates intermediate inputs before invoking each job. Register compatible
-job names and versions in every worker that should process them. Missing
-registrations leave those jobs pending. Keep old definitions available while
-jobs for those versions remain unfinished.
+JSON-compatible.
+
+The FastLifecycle mypy plugin checks adjacent steps in `sequence()` calls of
+any length, including async jobs, nested groups, and unpacked tuples with
+known steps. Enable it in the mypy configuration used by your editor and CI.
+
+```toml
+[tool.mypy]
+plugins = ["fastlifecycle.mypy_plugin"]
+```
+
+Before any job runs, the scheduler checks direct connections between jobs
+whose annotated JSON types are clearly incompatible. This applies to
+standalone processes and flow DAGs, including longer and nested sequences.
+The worker validates actual inputs before invoking each job, including values
+from dynamic compositions that mypy cannot resolve.
+
+Register compatible job names and versions in every worker that should process
+them. Missing registrations leave those jobs pending. Keep old definitions
+available while jobs for those versions remain unfinished.
 
 `schedule` persists the process graph, inputs, and dependencies atomically. An
 optional `idempotency_key` is global to this database: repeating the same key

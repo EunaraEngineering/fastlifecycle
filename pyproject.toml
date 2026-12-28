@@ -73,6 +73,7 @@ known-first-party = ["fastlifecycle"]
 [tool.mypy]
 python_version = "3.10"
 files = ["src", "tests"]
+plugins = ["fastlifecycle.mypy_plugin"]
 strict = true
 warn_unreachable = true
 show_error_codes = true
