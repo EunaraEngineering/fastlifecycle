@@ -9,6 +9,8 @@ import sys
 import time
 from pathlib import Path
 
+from flow_support import dispatch_and_wait
+
 from fastlifecycle import Entity, FastLifecycle, State, flow, job, stay
 from fastlifecycle.persistence.sqlite import SQLiteStorage
 
@@ -60,8 +62,11 @@ def prepare(path: Path) -> None:
     with sqlite3.connect(path) as connection:
         connection.execute("CREATE TABLE effects (value TEXT NOT NULL)")
     asyncio.run(
-        FastLifecycle(storage).dispatch(
-            Order.receive, entity_id="one", idempotency_key="test-test_job_processes-62"
+        dispatch_and_wait(
+            FastLifecycle(storage),
+            Order.receive,
+            entity_id="one",
+            idempotency_key="test-test_job_processes-62",
         )
     )
 

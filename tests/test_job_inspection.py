@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import TypedDict
 
 import pytest
+from flow_support import dispatch_and_wait
 
 from fastlifecycle import Entity, FastLifecycle, SchemaNotReadyError, State, flow, stay
 from fastlifecycle.domain.entity import Job
@@ -72,7 +73,8 @@ def test_jobs_for_entity_is_bounded_and_links_each_history(tmp_path: Path) -> No
         ("two", "key"),
     ]:
         asyncio.run(
-            lifecycle.dispatch(
+            dispatch_and_wait(
+                lifecycle,
                 Order.receive_more if key == "other" else Order.receive,
                 entity_id=entity_id,
                 idempotency_key=key,

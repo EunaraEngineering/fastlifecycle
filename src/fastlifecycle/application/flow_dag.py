@@ -1,14 +1,14 @@
-"""Run declared flow processes independently of the submitting coroutine."""
+"""Execute queued flows independently of the submitting coroutine."""
 
 from __future__ import annotations
 
 import asyncio
-import inspect
 import uuid
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
-from fastlifecycle.domain.entity import Flow
+from fastlifecycle.domain.entity import Entity, Flow
 from fastlifecycle.domain.errors import (
     FlowError,
     FlowInputError,
@@ -16,6 +16,7 @@ from fastlifecycle.domain.errors import (
 )
 from fastlifecycle.domain.serialization import decode_json, encode_json
 from fastlifecycle.execution.flow_plan import FlowPlan, unpack_decision
+from fastlifecycle.execution.local import LocalExecution
 
 from .models import DispatchResult
 from .service import FastLifecycle, _apply_decision, _dispatch_result, _entity_type_name
@@ -25,6 +26,8 @@ if TYPE_CHECKING:
 
     from fastlifecycle.execution.scheduler import ProcessExecution, Scheduler
     from fastlifecycle.persistence.flow_dag_sqlite import SQLiteFlowDagStorage
+
+    from .ports import Execution
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,17 +86,22 @@ class FlowExecution:
                     dispatch = replace(dispatch, duplicate=False)
                 return dispatch
             if status in {"failed", "uncertain"}:
-                raise FlowError(f"Flow command {self.id} is {status}: {error}")
+                raise FlowError(
+                    f"Flow command {self.id} is {status}: {error or 'no details'}"
+                )
             await asyncio.sleep(poll_interval)
 
 
 class FlowCoordinator:
-    """Claim queued declarations and finalize completed jobs on shared SQLite."""
+    """Run queued flow handlers and finalize completed DAGs on shared SQLite."""
 
-    def __init__(self, scheduler: Scheduler) -> None:
+    def __init__(
+        self, scheduler: Scheduler, execution: Execution | None = None
+    ) -> None:
         from fastlifecycle.persistence.flow_dag_sqlite import SQLiteFlowDagStorage
 
         self.scheduler = scheduler
+        self._execution = execution or LocalExecution()
         self._store: SQLiteFlowDagStorage = SQLiteFlowDagStorage(
             scheduler._storage.storage
         )
@@ -116,22 +124,7 @@ class FlowCoordinator:
                 raise FlowInputError(f"A different DAG flow is registered for {key!r}.")
             self._dispatch_versions[flow] = version
 
-    async def start(
-        self,
-        flow: Flow,
-        *,
-        entity_id: str,
-        idempotency_key: str,
-        flow_version: str = "1",
-        expected_version: int | None = None,
-        **inputs: object,
-    ) -> FlowExecution:
-        """Persist a command for any coordinator that has its version registered."""
-        return await self._start(
-            flow, flow_version, entity_id, idempotency_key, expected_version, inputs
-        )
-
-    async def _start(
+    async def _enqueue(
         self,
         flow: Flow,
         flow_version: str,
@@ -158,7 +151,7 @@ class FlowCoordinator:
             idempotency_key=idempotency_key,
             inputs=restored,
             owner=uuid.uuid4().hex,
-            dag_version=version,
+            flow_version=version,
             expected_version=expected_version,
         )
         return FlowExecution(command_id, self, not submitted)
@@ -167,7 +160,7 @@ class FlowCoordinator:
         """Reopen a queued flow by its persisted command ID."""
         return FlowExecution(command_id, self)
 
-    async def _declare(self, row: sqlite3.Row, flow: Flow, owner: str) -> None:
+    async def _execute(self, row: sqlite3.Row, flow: Flow, owner: str) -> None:
         from sqlite3 import Error as SQLiteError
 
         storage = self._store.storage
@@ -177,35 +170,20 @@ class FlowCoordinator:
         started = False
         try:
             inputs = decode_json(row["inputs_json"])
-            duplicate = await asyncio.to_thread(
-                storage.find_command,
-                entity_type=row["entity_type"],
-                entity_id=row["entity_id"],
-                idempotency_key=row["idempotency_key"],
-                trigger=row["flow"],
-                inputs=inputs,
-            )
-            if duplicate is not None:
-                await asyncio.to_thread(
-                    storage.settle_flow,
-                    command_id=command_id,
-                    owner=owner,
-                    status="completed",
-                )
-                return
             snapshot = await asyncio.to_thread(
                 storage.load, entity_type=row["entity_type"], entity_id=row["entity_id"]
             )
-            entity, version, _ = FastLifecycle._prepare_flow(
+            entity, version, source = FastLifecycle._prepare_flow(
                 flow, entity_type, row["entity_id"], snapshot, row["expected_version"]
             )
-            values = encode_json(entity._persistent_values())
+            original = deepcopy(entity._persistent_values())
             flow.validate_arguments(inputs)
             started = True
             method = flow._function.__get__(entity, entity_type)
-            declaration = await asyncio.to_thread(method, **inputs)
-            if inspect.isawaitable(declaration):
-                declaration = await declaration
+            decision = await self._execution.run(method, **inputs)
+            if not isinstance(decision, FlowPlan):
+                await self._commit(row, flow, entity, source, decision, version, owner)
+                return
         except BaseException as error:
             await asyncio.to_thread(
                 storage.settle_flow,
@@ -213,22 +191,19 @@ class FlowCoordinator:
                 owner=owner,
                 status="uncertain" if started else "failed",
                 error=f"{type(error).__name__}: {error}",
+                strict=False,
             )
             if not isinstance(error, Exception) or isinstance(error, SQLiteError):
                 raise
             return
 
         try:
-            if not isinstance(declaration, FlowPlan):
-                raise InvalidFlowDecisionError(
-                    "A queued DAG flow must return a FlowPlan."
-                )
-            if values != encode_json(entity._persistent_values()):
+            if encode_json(original) != encode_json(entity._persistent_values()):
                 raise InvalidFlowDecisionError(
                     "A DAG declaration cannot change entity fields. "
                     "Return field changes from the final job."
                 )
-            plan = self.scheduler._prepare(declaration.executable, declaration.input)
+            plan = self.scheduler._prepare(decision.executable, decision.input)
             if "job" not in plan.output_expression:
                 raise InvalidFlowDecisionError("A flow DAG must end in a single job.")
         except (FlowError, TypeError, ValueError) as error:
@@ -241,7 +216,38 @@ class FlowCoordinator:
             )
             return
         await asyncio.to_thread(
-            self._store.attach, command_id, owner, version, plan, declaration.input
+            self._store.attach, command_id, owner, version, plan, decision.input
+        )
+
+    async def _commit(
+        self,
+        row: sqlite3.Row,
+        flow: Flow,
+        entity: Entity,
+        source: object,
+        decision: object,
+        version: int,
+        owner: str | None,
+    ) -> None:
+        resolved, target = await _apply_decision(entity, flow, source, decision)
+        await asyncio.to_thread(
+            self._store.storage.commit,
+            entity_type=row["entity_type"],
+            entity_id=row["entity_id"],
+            trigger=flow.name,
+            outcome=resolved.outcome,
+            source_state=source,
+            target_state=target,
+            state_changed=source != target,
+            expected_version=version,
+            entity_values=entity._persistent_values(),
+            inputs=decode_json(row["inputs_json"]),
+            result=resolved.result,
+            idempotency_key=row["idempotency_key"],
+            jobs=resolved.jobs,
+            dag_command_id=row["id"] if owner is None else None,
+            flow_command_id=row["id"] if owner is not None else None,
+            flow_owner=owner,
         )
 
     async def _finalize(self, row: sqlite3.Row, flow: Flow) -> None:
@@ -258,24 +264,7 @@ class FlowCoordinator:
                 flow, entity_type, row["entity_id"], snapshot, row["base_version"]
             )
             decision = unpack_decision(decode_json(row["result_json"]), type(source))
-            decision, target = await _apply_decision(entity, flow, source, decision)
-            await asyncio.to_thread(
-                storage.commit,
-                entity_type=row["entity_type"],
-                entity_id=row["entity_id"],
-                trigger=flow.name,
-                outcome=decision.outcome,
-                source_state=source,
-                target_state=target,
-                state_changed=source != target,
-                expected_version=version,
-                entity_values=entity._persistent_values(),
-                inputs=decode_json(row["inputs_json"]),
-                result=decision.result,
-                idempotency_key=row["idempotency_key"],
-                jobs=(),
-                dag_command_id=row["id"],
-            )
+            await self._commit(row, flow, entity, source, decision, version, None)
         except SQLiteError:
             raise
         except Exception as error:
@@ -293,7 +282,7 @@ class FlowCoordinator:
         await asyncio.to_thread(self._store.storage.check_compatible)
         flows = self._available_flows()
         for row in await asyncio.to_thread(self._store.ready):
-            flow = flows.get((row["entity_type"], row["flow"], row["dag_version"]))
+            flow = flows.get((row["entity_type"], row["flow"], row["flow_version"]))
             if flow is not None:
                 await self._finalize(row, flow)
                 return True
@@ -304,13 +293,13 @@ class FlowCoordinator:
         key = (
             row_or_none["entity_type"],
             row_or_none["flow"],
-            row_or_none["dag_version"],
+            row_or_none["flow_version"],
         )
-        await self._declare(row_or_none, flows[key], owner)
+        await self._execute(row_or_none, flows[key], owner)
         return True
 
     async def run(self, *, poll_interval: float = 0.1) -> None:
-        """Poll independently of clients that start or wait for commands."""
+        """Poll independently of clients that submit or wait for commands."""
         if poll_interval <= 0:
             raise ValueError("poll_interval must be positive")
         while True:

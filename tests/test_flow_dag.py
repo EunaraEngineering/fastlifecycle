@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+from flow_support import dispatch_and_wait
 
 from fastlifecycle import (
     Entity,
@@ -159,14 +160,18 @@ def database(path: Path) -> SQLiteStorage:
 
 
 async def create(lifecycle: FastLifecycle, entity_id: str = "order") -> None:
-    await lifecycle.dispatch(
-        Order.create, entity_id=entity_id, idempotency_key="create"
+    await dispatch_and_wait(
+        lifecycle, Order.create, entity_id=entity_id, idempotency_key="create"
     )
+
+
+def client_for(coordinator: FlowCoordinator) -> FastLifecycle:
+    return FastLifecycle(coordinator._store.storage, flow_coordinator=coordinator)
 
 
 async def submit(manager: FlowCoordinator, kind: str, *, quantity: int = 5) -> int:
     return (
-        await manager.start(
+        await client_for(manager).dispatch(
             Order.update,
             entity_id="order",
             idempotency_key=kind,
@@ -182,14 +187,14 @@ def test_dag_flow_dispatch_and_finalization_after_restart(tmp_path: Path) -> Non
         storage = database(path)
         lifecycle, scheduler, coordinator = setup(path)
         await create(lifecycle)
-        execution = await coordinator.start(
+        execution = await client_for(coordinator).dispatch(
             Order.fulfill,
             entity_id="order",
             idempotency_key="run",
             quantity=4,
             expected_version=1,
         )
-        duplicate = await coordinator.start(
+        duplicate = await client_for(coordinator).dispatch(
             Order.fulfill,
             entity_id="order",
             idempotency_key="run",
@@ -200,7 +205,7 @@ def test_dag_flow_dispatch_and_finalization_after_restart(tmp_path: Path) -> Non
         assert await execution.status() == ("pending", None)
         assert await execution.process() is None
         with pytest.raises(IdempotencyConflictError):
-            await coordinator.start(
+            await client_for(coordinator).dispatch(
                 Order.fulfill,
                 entity_id="order",
                 idempotency_key="run",
@@ -293,8 +298,8 @@ def test_rejected_flow_does_not_change_entity(
             await execution.wait()
         assert len(lifecycle.history(Order, "order")) == 1
         assert (
-            await lifecycle.dispatch(
-                Order.note, entity_id="order", idempotency_key="next"
+            await dispatch_and_wait(
+                lifecycle, Order.note, entity_id="order", idempotency_key="next"
             )
         ).version == 2
 
@@ -400,7 +405,7 @@ def test_version_eight_upgrade_keeps_standalone_process(tmp_path: Path) -> None:
     with sqlite3.connect(path) as db:
         db.execute("DROP TABLE fastlifecycle_flow_dags")
         db.execute("DROP INDEX fastlifecycle_flow_dag_queue_idx")
-        db.execute("ALTER TABLE fastlifecycle_flow_queue DROP COLUMN dag_version")
+        db.execute("ALTER TABLE fastlifecycle_flow_queue DROP COLUMN flow_version")
         db.execute("ALTER TABLE fastlifecycle_flow_queue DROP COLUMN expected_version")
         db.execute("DROP TABLE fastlifecycle_process_resolutions")
         db.execute("ALTER TABLE fastlifecycle_processes DROP COLUMN recovery_policy")
@@ -457,8 +462,8 @@ class ConcurrentOrder(Entity):
         )
 
     @flow
-    def follow(self, quantity: int) -> FlowPlan:
-        return FlowPlan(keep, quantity)
+    def follow(self, quantity: int) -> FlowDecision:
+        return stay(outcome="kept", changes={"quantity": quantity})
 
 
 def test_database_coordinates_dag_across_processes(tmp_path: Path) -> None:
@@ -477,13 +482,13 @@ asyncio.run(FastLifecycle(SQLiteStorage(Path(sys.argv[2]))).serve())
         path = tmp_path / "shared.db"
         storage = database(path)
         lifecycle = FastLifecycle(storage)
-        run = await lifecycle.start(
+        run = await lifecycle.dispatch(
             ConcurrentOrder.create,
             entity_id="a",
             idempotency_key="create",
             directory=str(tmp_path),
         )
-        second = await lifecycle.start(
+        second = await lifecycle.dispatch(
             ConcurrentOrder.follow,
             entity_id="a",
             idempotency_key="next",
@@ -491,7 +496,7 @@ asyncio.run(FastLifecycle(SQLiteStorage(Path(sys.argv[2]))).serve())
         )
         another_dir = tmp_path / "another"
         another_dir.mkdir()
-        other = await lifecycle.start(
+        other = await lifecycle.dispatch(
             ConcurrentOrder.create,
             entity_id="b",
             idempotency_key="create",
@@ -551,7 +556,7 @@ def recoverable_scheduler(path: Path) -> tuple[Scheduler, FlowCoordinator]:
     scheduler = Scheduler(SQLiteStorage(path))
     scheduler.register(interruptible, keep)
     coordinator = FlowCoordinator(scheduler)
-    coordinator.register(RecoverableOrder.create)
+    coordinator.register(RecoverableOrder.create, RecoverableOrder.follow)
     return scheduler, coordinator
 
 
@@ -572,7 +577,7 @@ asyncio.run(Worker(scheduler, lease_seconds=0.2, heartbeat_seconds=0.02).run_one
         lifecycle = FastLifecycle(storage)
         _, coordinator = recoverable_scheduler(path)
         marker = tmp_path / "effect"
-        handle = await coordinator.start(
+        handle = await client_for(coordinator).dispatch(
             RecoverableOrder.create,
             entity_id="order",
             idempotency_key="create",
@@ -594,10 +599,8 @@ asyncio.run(Worker(scheduler, lease_seconds=0.2, heartbeat_seconds=0.02).run_one
         scheduler, restarted = recoverable_scheduler(path)
         handle = restarted.get_execution(handle.id)
         worker = Worker(scheduler)
-        inline = asyncio.create_task(
-            lifecycle.dispatch(
-                RecoverableOrder.follow, entity_id="order", idempotency_key="next"
-            )
+        following = await lifecycle.dispatch(
+            RecoverableOrder.follow, entity_id="order", idempotency_key="next"
         )
         try:
 
@@ -608,7 +611,7 @@ asyncio.run(Worker(scheduler, lease_seconds=0.2, heartbeat_seconds=0.02).run_one
 
             await asyncio.wait_for(wait_for_uncertainty(), 5)
             assert (await handle.status())[0] == "uncertain"
-            assert not inline.done()
+            assert (await following.status())[0] == "pending"
             assert not await worker.run_one()
             process = await handle.process()
             assert process is not None
@@ -632,12 +635,11 @@ asyncio.run(Worker(scheduler, lease_seconds=0.2, heartbeat_seconds=0.02).run_one
             assert await worker.run_one()
             assert await restarted.run_one()
             assert (await handle.wait()).version == 1
-            assert (await asyncio.wait_for(inline, 2)).version == 2
+            assert await restarted.run_one()
+            assert (await asyncio.wait_for(following.wait(), 2)).version == 2
             assert (await process.jobs())[0].attempts == interrupted.attempts
         finally:
-            if not inline.done():
-                inline.cancel()
-                await asyncio.gather(inline, return_exceptions=True)
+            await lifecycle.aclose()
 
     asyncio.run(check())
 
@@ -648,15 +650,16 @@ def test_dag_flow_uses_registered_version_and_preserves_fifo(tmp_path: Path) -> 
         database(path)
         lifecycle, scheduler, coordinator = setup(path)
         await create(lifecycle)
-        ahead = await coordinator.start(
+        other = FlowCoordinator(scheduler)
+        other.register(Order.update, version="2")
+        ahead = await client_for(other).dispatch(
             Order.update,
             entity_id="order",
             idempotency_key="v2",
-            flow_version="2",
             quantity=1,
             expected_version=1,
         )
-        behind = await coordinator.start(
+        behind = await client_for(coordinator).dispatch(
             Order.update,
             entity_id="order",
             idempotency_key="v1",
@@ -665,7 +668,7 @@ def test_dag_flow_uses_registered_version_and_preserves_fifo(tmp_path: Path) -> 
         )
         assert not await coordinator.run_one()
         with pytest.raises(IdempotencyConflictError):
-            await coordinator.start(
+            await client_for(coordinator).dispatch(
                 Order.update,
                 entity_id="order",
                 idempotency_key="v2",
@@ -695,60 +698,43 @@ def test_dispatch_routes_registered_dag_and_waits_for_entity_commit(
         submitter = FlowCoordinator(Scheduler(storage))
         submitter.register(Order.fulfill, version="2")
         lifecycle = FastLifecycle(storage, flow_coordinator=submitter)
-        await create(lifecycle)
+        await create(FastLifecycle(storage))
 
         _, scheduler, remote = setup(path)
         remote.register(Order.fulfill, version="2")
-        original = asyncio.create_task(
-            lifecycle.dispatch(
-                Order.fulfill,
-                entity_id="order",
-                idempotency_key="confirm",
-                expected_version=1,
-                quantity=2,
-            )
+        original = await lifecycle.dispatch(
+            Order.fulfill,
+            entity_id="order",
+            idempotency_key="confirm",
+            expected_version=1,
+            quantity=2,
         )
-        try:
-
-            async def claim() -> None:
-                while not await remote.run_one():
-                    await asyncio.sleep(0.01)
-
-            await asyncio.wait_for(claim(), 3)
-            assert not original.done()
-            assert len(lifecycle.history(Order, "order")) == 1
-            equivalent = asyncio.create_task(
-                lifecycle.dispatch(
-                    Order.fulfill,
-                    entity_id="order",
-                    idempotency_key="confirm",
-                    expected_version=1,
-                    quantity=2,
-                )
-            )
-            try:
-                worker = Worker(scheduler)
-                while await worker.run_one():
-                    pass
-                assert not original.done()
-                assert await remote.run_one()
-                result, duplicate = await asyncio.wait_for(
-                    asyncio.gather(original, equivalent), 3
-                )
-                assert (result.outcome, result.result, result.version) == (
-                    "done",
-                    {"quantity": 34},
-                    2,
-                )
-                assert not result.duplicate
-                assert duplicate.duplicate
-                assert len(lifecycle.history(Order, "order")) == 2
-            finally:
-                equivalent.cancel()
-                await asyncio.gather(equivalent, return_exceptions=True)
-        finally:
-            original.cancel()
-            await asyncio.gather(original, return_exceptions=True)
+        assert await remote.run_one()
+        assert len(lifecycle.history(Order, "order")) == 1
+        equivalent = await lifecycle.dispatch(
+            Order.fulfill,
+            entity_id="order",
+            idempotency_key="confirm",
+            expected_version=1,
+            quantity=2,
+        )
+        assert original.id == equivalent.id
+        worker = Worker(scheduler)
+        while await worker.run_one():
+            pass
+        assert (await original.status())[0] == "running"
+        assert await remote.run_one()
+        result, duplicate = await asyncio.wait_for(
+            asyncio.gather(original.wait(), equivalent.wait()), 3
+        )
+        assert (result.outcome, result.result, result.version) == (
+            "done",
+            {"quantity": 34},
+            2,
+        )
+        assert not result.duplicate
+        assert duplicate.duplicate
+        assert len(lifecycle.history(Order, "order")) == 2
 
     asyncio.run(check())
 
@@ -760,23 +746,23 @@ def test_dispatch_coordinator_uses_lifecycle_storage(tmp_path: Path) -> None:
         FastLifecycle(storage, flow_coordinator=FlowCoordinator(Scheduler(different)))
 
 
-def test_dispatch_reports_missing_dag_return_annotation(tmp_path: Path) -> None:
-    class Undeclared(Order):
+def test_service_uses_the_return_value_to_select_dag_execution(tmp_path: Path) -> None:
+    class Dynamic(Order):
         @flow(is_creation=True)
-        def undeclared(self, value: int) -> object:
+        def create_plan(self, value: int) -> object:
             return FlowPlan(keep, value)
 
     async def check() -> None:
-        storage = database(tmp_path / "flow.db")
-        lifecycle = FastLifecycle(storage)
-        with pytest.raises(FlowError, match="Declare FlowPlan as its return type"):
-            await lifecycle.dispatch(
-                Undeclared.undeclared,
-                entity_id="order",
-                idempotency_key="confirm",
-                value=2,
-            )
-        assert lifecycle.history(Undeclared, "order") == []
+        lifecycle = FastLifecycle(database(tmp_path / "flow.db"))
+        result = await dispatch_and_wait(
+            lifecycle,
+            Dynamic.create_plan,
+            entity_id="order",
+            idempotency_key="create",
+            value=2,
+        )
+        assert result.outcome == "kept"
+        assert result.version == 1
 
     asyncio.run(check())
 
@@ -791,46 +777,41 @@ def test_dispatch_waits_for_an_explicit_service(tmp_path: Path) -> None:
         standalone = Scheduler(storage)
         standalone.register(increment)
         independent = await standalone.schedule(increment, input=3)
-        dispatch = asyncio.create_task(
-            client.dispatch(
-                Order.fulfill,
-                entity_id="order",
-                idempotency_key="confirm",
-                expected_version=1,
-                quantity=2,
-            )
+        command = await client.dispatch(
+            Order.fulfill,
+            entity_id="order",
+            idempotency_key="confirm",
+            expected_version=1,
+            quantity=2,
         )
-        try:
-            with pytest.raises(asyncio.TimeoutError):
-                await asyncio.wait_for(asyncio.shield(dispatch), 0.25)
-            duplicate = await client.start(
-                Order.fulfill,
-                entity_id="order",
-                idempotency_key="confirm",
-                expected_version=1,
-                quantity=2,
-            )
-            assert await duplicate.status() == ("pending", None)
-            assert await duplicate.process() is None
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(command.wait(), 0.25)
+        duplicate = await client.dispatch(
+            Order.fulfill,
+            entity_id="order",
+            idempotency_key="confirm",
+            expected_version=1,
+            quantity=2,
+        )
+        assert duplicate.id == command.id
+        assert await duplicate.status() == ("pending", None)
+        assert await duplicate.process() is None
 
-            server = FastLifecycle(SQLiteStorage(path))
-            service = asyncio.create_task(server.serve())
-            try:
-                result = await asyncio.wait_for(dispatch, 5)
-                assert result.version == 2
-                assert result.outcome == "done"
-                assert result.result == {"quantity": 34}
-                assert (await independent.status())[0] == "pending"
-                assert (await duplicate.wait()).duplicate
-                process = await client.get_execution(duplicate.id).process()
-                assert process is not None
-                assert [job.status for job in await process.jobs()] == ["succeeded"] * 4
-            finally:
-                await server.aclose()
-                await service
+        server = FastLifecycle(SQLiteStorage(path))
+        service = asyncio.create_task(server.serve())
+        try:
+            result = await asyncio.wait_for(command.wait(), 5)
+            assert result.version == 2
+            assert result.outcome == "done"
+            assert result.result == {"quantity": 34}
+            assert (await independent.status())[0] == "pending"
+            assert (await duplicate.wait()).duplicate
+            process = await client.get_execution(duplicate.id).process()
+            assert process is not None
+            assert [job.status for job in await process.jobs()] == ["succeeded"] * 4
         finally:
-            dispatch.cancel()
-            await asyncio.gather(dispatch, return_exceptions=True)
+            await server.aclose()
+            await service
 
     asyncio.run(check())
 
@@ -851,12 +832,11 @@ def stay_final(quantity: int) -> FlowDecision:
 def test_automatic_runtime_resumes_configured_flow_version(tmp_path: Path) -> None:
     async def check() -> None:
         storage = database(tmp_path / "flow.db")
-        submitter = FlowCoordinator(Scheduler(storage))
-        execution = await submitter.start(
+        submitter = FastLifecycle(storage)
+        execution = await submitter.dispatch(
             VersionedOrder.create,
             entity_id="order",
             idempotency_key="create",
-            flow_version="2",
             quantity=7,
         )
         lifecycle = FastLifecycle(storage)
@@ -896,23 +876,18 @@ def test_cancelling_automatic_dispatch_leaves_dag_running(tmp_path: Path) -> Non
         lifecycle = FastLifecycle(storage)
         service = asyncio.create_task(lifecycle.serve())
         try:
-            dispatch = asyncio.create_task(
-                lifecycle.dispatch(
-                    PausedOrder.create,
-                    entity_id="order",
-                    idempotency_key="create",
-                    quantity=5,
-                )
+            command = await lifecycle.dispatch(
+                PausedOrder.create,
+                entity_id="order",
+                idempotency_key="create",
+                quantity=5,
             )
+            dispatch = asyncio.create_task(command.wait())
             try:
                 await asyncio.wait_for(started.wait(), 5)
                 dispatch.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await dispatch
-                name = f"{PausedOrder.__module__}.{PausedOrder.__qualname__}"
-                (command,) = storage.flows_for_entity(
-                    entity_type=name, entity_id="order"
-                )
                 release.set()
                 result = await asyncio.wait_for(
                     lifecycle.get_execution(command.id).wait(), 5
@@ -939,3 +914,63 @@ def test_service_surfaces_unexpected_daemon_failure(
     lifecycle = FastLifecycle(database(tmp_path / "flow.db"))
     with pytest.raises(RuntimeError, match="worker stopped"):
         asyncio.run(lifecycle.serve())
+
+
+def test_v9_upgrade_resumes_a_queued_dag_without_repeating_jobs(tmp_path: Path) -> None:
+    async def check() -> None:
+        path = tmp_path / "upgrade.db"
+        storage = database(path)
+        lifecycle, scheduler, coordinator = setup(path)
+        await create(lifecycle)
+        execution = await lifecycle.dispatch(
+            Order.update,
+            entity_id="order",
+            idempotency_key="dag",
+            quantity=5,
+            kind="retry",
+        )
+        assert await coordinator.run_one()
+        assert await Worker(scheduler).run_one()
+        with sqlite3.connect(path) as db:
+            db.execute(
+                "ALTER TABLE fastlifecycle_flow_queue "
+                "RENAME COLUMN flow_version TO dag_version"
+            )
+            db.execute("UPDATE fastlifecycle_schema_version SET version=9")
+        storage.migrate()
+        assert await Worker(scheduler).run_one()
+        assert await coordinator.run_one()
+        process = await lifecycle.get_execution(execution.id).process()
+        assert process is not None
+        assert [len(job.attempts) for job in await process.jobs()] == [1, 1]
+        assert (await execution.wait()).version == 2
+
+    asyncio.run(check())
+
+
+def test_ordinary_flow_rolls_back_if_queue_completion_fails(tmp_path: Path) -> None:
+    async def check() -> None:
+        path = tmp_path / "ordinary.db"
+        storage = database(path)
+        lifecycle = FastLifecycle(storage)
+        with sqlite3.connect(path) as db:
+            db.execute(
+                "CREATE TRIGGER fail_completion BEFORE UPDATE OF status "
+                "ON fastlifecycle_flow_queue WHEN NEW.status='completed' "
+                "BEGIN SELECT RAISE(ABORT, 'cannot close command'); END"
+            )
+        execution = await lifecycle.dispatch(
+            Order.create, entity_id="order", idempotency_key="create"
+        )
+        service = asyncio.create_task(lifecycle.serve())
+        try:
+            with pytest.raises(FlowError, match=r"uncertain.*cannot close command"):
+                await asyncio.wait_for(execution.wait(), 5)
+            assert lifecycle.get(Order, "order") is None
+            assert lifecycle.history(Order, "order") == []
+        finally:
+            await lifecycle.aclose()
+            with pytest.raises(sqlite3.IntegrityError, match="cannot close command"):
+                await service
+
+    asyncio.run(check())

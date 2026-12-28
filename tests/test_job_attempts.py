@@ -5,6 +5,7 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+from flow_support import dispatch_and_wait
 
 from fastlifecycle import Entity, FastLifecycle, State, flow, stay
 from fastlifecycle.application.models import ClaimedJob
@@ -33,8 +34,11 @@ def setup_job(path: Path) -> SQLiteStorage:
     storage = SQLiteStorage(path)
     storage.migrate()
     asyncio.run(
-        FastLifecycle(storage).dispatch(
-            Order.receive, entity_id="one", idempotency_key="test-test_job_attempts-35"
+        dispatch_and_wait(
+            FastLifecycle(storage),
+            Order.receive,
+            entity_id="one",
+            idempotency_key="test-test_job_attempts-35",
         )
     )
     return storage

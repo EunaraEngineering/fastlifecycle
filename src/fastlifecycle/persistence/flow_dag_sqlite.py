@@ -58,7 +58,7 @@ class SQLiteFlowDagStorage:
                 "FROM fastlifecycle_flow_queue q "
                 "LEFT JOIN fastlifecycle_flow_dags l ON l.command_id=q.id "
                 "LEFT JOIN fastlifecycle_processes p ON p.id=l.dag_id "
-                "WHERE q.id=? AND q.dag_version IS NOT NULL",
+                "WHERE q.id=?",
                 (command_id,),
             ).fetchone()
         if row is None:
@@ -72,14 +72,14 @@ class SQLiteFlowDagStorage:
             db.execute("BEGIN IMMEDIATE")
             rows = db.execute(
                 "SELECT q.* FROM fastlifecycle_flow_queue q "
-                "WHERE q.status='pending' AND q.dag_version IS NOT NULL "
+                "WHERE q.status='pending' AND q.flow_version IS NOT NULL "
                 "AND NOT EXISTS (SELECT 1 FROM fastlifecycle_flow_queue p "
                 "WHERE p.entity_type=q.entity_type AND p.entity_id=q.entity_id "
                 "AND p.id<q.id AND p.status IN ('pending','running','uncertain')) "
                 "ORDER BY q.id"
             )
             for row in rows:
-                if (row["entity_type"], row["flow"], row["dag_version"]) in compatible:
+                if (row["entity_type"], row["flow"], row["flow_version"]) in compatible:
                     db.execute(
                         "UPDATE fastlifecycle_flow_queue SET status='running', "
                         "owner=?, process_id=?, hostname=?, started_at=? WHERE id=?",

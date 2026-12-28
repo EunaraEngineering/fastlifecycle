@@ -6,21 +6,19 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from flow_support import dispatch_and_wait, serving
 
 from fastlifecycle import (
     Entity,
-    EntityAlreadyExistsError,
-    EntityNotFoundError,
     FastLifecycle,
+    FlowError,
     FlowInputError,
     IdempotencyConflictError,
-    InvalidStateError,
     State,
     flow,
     stay,
     transition_to,
 )
-from fastlifecycle.application.models import StoredCommand
 from fastlifecycle.persistence.sqlite import SQLiteStorage
 
 
@@ -57,43 +55,71 @@ def test_creation_existing_and_unrestricted_states(tmp_path: Path) -> None:
     lifecycle = FastLifecycle(storage)
 
     async def scenario() -> None:
-        with pytest.raises(EntityNotFoundError, match="does not exist"):
-            await lifecycle.dispatch(
+        with pytest.raises(FlowError, match="does not exist"):
+            await dispatch_and_wait(
+                lifecycle,
                 Item.finish,
                 entity_id="one",
                 idempotency_key="test-test_flow_creation-60",
             )
-        first = await lifecycle.dispatch(
-            Item.create, entity_id="one", idempotency_key="create", name="book"
+        first = await dispatch_and_wait(
+            lifecycle,
+            Item.create,
+            entity_id="one",
+            idempotency_key="create",
+            name="book",
         )
-        duplicate = await lifecycle.dispatch(
-            Item.create, entity_id="one", idempotency_key="create", name="book"
+        duplicate = await dispatch_and_wait(
+            lifecycle,
+            Item.create,
+            entity_id="one",
+            idempotency_key="create",
+            name="book",
         )
         assert (first.version, duplicate.version, duplicate.duplicate) == (1, 1, True)
         with pytest.raises(IdempotencyConflictError):
-            await lifecycle.dispatch(
-                Item.create, entity_id="one", idempotency_key="create", name="other"
+            await dispatch_and_wait(
+                lifecycle,
+                Item.create,
+                entity_id="one",
+                idempotency_key="create",
+                name="other",
             )
-        with pytest.raises(EntityAlreadyExistsError, match="already exists"):
-            await lifecycle.dispatch(
-                Item.create, entity_id="one", idempotency_key="another", name="book"
+        with pytest.raises(FlowError, match="already exists"):
+            await dispatch_and_wait(
+                lifecycle,
+                Item.create,
+                entity_id="one",
+                idempotency_key="another",
+                name="book",
             )
-        await lifecycle.dispatch(
-            Item.note, entity_id="one", idempotency_key="test-test_flow_creation-76"
+        await dispatch_and_wait(
+            lifecycle,
+            Item.note,
+            entity_id="one",
+            idempotency_key="test-test_flow_creation-76",
         )
-        await lifecycle.dispatch(
-            Item.finish, entity_id="one", idempotency_key="test-test_flow_creation-77"
+        await dispatch_and_wait(
+            lifecycle,
+            Item.finish,
+            entity_id="one",
+            idempotency_key="test-test_flow_creation-77",
         )
-        with pytest.raises(InvalidStateError):
-            await lifecycle.dispatch(
+        with pytest.raises(FlowError, match="InvalidStateError"):
+            await dispatch_and_wait(
+                lifecycle,
                 Item.finish,
                 entity_id="one",
                 idempotency_key="test-test_flow_creation-79",
             )
-        await lifecycle.dispatch(
-            Item.note, entity_id="one", idempotency_key="test-test_flow_creation-80"
+        await dispatch_and_wait(
+            lifecycle,
+            Item.note,
+            entity_id="one",
+            idempotency_key="test-test_flow_creation-80",
         )
-        await lifecycle.dispatch(
+        await dispatch_and_wait(
+            lifecycle,
             Item.note_tuple,
             entity_id="one",
             idempotency_key="test-test_flow_creation-81",
@@ -138,7 +164,7 @@ def test_competing_creation_commands(tmp_path: Path, same_key: bool) -> None:
         class RacingItem(Entity):
             state: Status = Status.NEW
 
-            @flow(is_creation=True)
+            @flow(is_creation=True, version=str(same_key))
             async def create(self) -> object:
                 nonlocal calls
                 calls += 1
@@ -146,21 +172,23 @@ def test_competing_creation_commands(tmp_path: Path, same_key: bool) -> None:
                 await release_first.wait()
                 return stay(outcome="created")
 
-        first = asyncio.create_task(
-            lifecycle.dispatch(RacingItem.create, entity_id="one", idempotency_key="a")
-        )
-        await first_started.wait()
-        second = asyncio.create_task(
-            lifecycle.dispatch(
-                RacingItem.create,
-                entity_id="one",
-                idempotency_key="a" if same_key else "b",
+        async with serving(lifecycle):
+            first = await lifecycle.dispatch(
+                RacingItem.create, entity_id="one", idempotency_key="a"
             )
-        )
-        await asyncio.sleep(0.1)
-        assert calls == 1
-        release_first.set()
-        results = await asyncio.gather(first, second, return_exceptions=True)
+            try:
+                await asyncio.wait_for(first_started.wait(), 5)
+                second = await lifecycle.dispatch(
+                    RacingItem.create,
+                    entity_id="one",
+                    idempotency_key="a" if same_key else "b",
+                )
+                assert calls == 1
+            finally:
+                release_first.set()
+            results = await asyncio.gather(
+                first.wait(), second.wait(), return_exceptions=True
+            )
         assert calls == 1
         assert len(lifecycle.history(RacingItem, "one")) == 1
         if same_key:
@@ -175,53 +203,34 @@ def test_competing_creation_commands(tmp_path: Path, same_key: bool) -> None:
             )
         else:
             assert (
-                sum(isinstance(result, EntityAlreadyExistsError) for result in results)
+                sum(
+                    isinstance(result, FlowError)
+                    and "EntityAlreadyExistsError" in str(result)
+                    for result in results
+                )
                 == 1
             )
 
     asyncio.run(scenario())
 
 
-def test_duplicate_committed_between_lookup_and_load(tmp_path: Path) -> None:
-    class LateLookupStorage(SQLiteStorage):
-        skip = False
-
-        def find_command(
-            self,
-            *,
-            entity_type: str,
-            entity_id: str,
-            idempotency_key: str | None,
-            trigger: str,
-            inputs: dict[str, Any],
-        ) -> StoredCommand | None:
-            if self.skip:
-                self.skip = False
-                return None
-            return super().find_command(
-                entity_type=entity_type,
-                entity_id=entity_id,
-                idempotency_key=idempotency_key,
-                trigger=trigger,
-                inputs=inputs,
-            )
-
-    storage = LateLookupStorage(tmp_path / "late.db")
+def test_duplicate_committed_before_queue_preserves_result(tmp_path: Path) -> None:
+    storage = SQLiteStorage(tmp_path / "late.db")
     storage.migrate()
     lifecycle = FastLifecycle(storage)
-    asyncio.run(
-        lifecycle.dispatch(
+
+    async def scenario() -> None:
+        first = await dispatch_and_wait(
+            lifecycle, Item.create, entity_id="one", idempotency_key="key", name="book"
+        )
+        with sqlite3.connect(storage.path) as connection:
+            connection.execute("DELETE FROM fastlifecycle_flow_invocations")
+            connection.execute("DELETE FROM fastlifecycle_flow_queue")
+        duplicate = await lifecycle.dispatch(
             Item.create, entity_id="one", idempotency_key="key", name="book"
         )
-    )
-    # Simulate a command committed before queue records were introduced.
-    with sqlite3.connect(storage.path) as connection:
-        connection.execute("DELETE FROM fastlifecycle_flow_invocations")
-        connection.execute("DELETE FROM fastlifecycle_flow_queue")
-    storage.skip = True
-    result = asyncio.run(
-        lifecycle.dispatch(
-            Item.create, entity_id="one", idempotency_key="key", name="book"
-        )
-    )
-    assert result.duplicate
+        assert await duplicate.status() == ("completed", None)
+        result = await duplicate.wait()
+        assert (result.version, result.duplicate) == (first.version, True)
+
+    asyncio.run(scenario())

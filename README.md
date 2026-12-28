@@ -69,10 +69,11 @@ SQLite as shown below. Schema migration is a deployment step: constructing a
 storage adapter or lifecycle does not create tables.
 
 ```python
+import asyncio
+
 from fastlifecycle import (
     Entity,
     FastLifecycle,
-    LocalExecution,
     State,
     stay,
     transition_to,
@@ -109,24 +110,34 @@ class Order(Entity):
         return stay(outcome="payment_pending")
 
 
-# Apply framework-owned DDL before the application accepts lifecycle work.
-storage = SQLiteStorage("fastlifecycle.db")
-storage.migrate()
-lifecycle = FastLifecycle(storage, LocalExecution())
+async def main():
+    # Apply framework-owned DDL before the application accepts lifecycle work.
+    storage = SQLiteStorage("fastlifecycle.db")
+    storage.migrate()
+    lifecycle = FastLifecycle(storage)
+    service = asyncio.create_task(lifecycle.serve())
+    try:
+        creation = await lifecycle.dispatch(
+            Order.create,
+            entity_id="order-123",
+            idempotency_key="create-order-123",
+        )
+        await creation.wait()
 
-await lifecycle.dispatch(
-    Order.create,
-    entity_id="order-123",
-    idempotency_key="create-order-123",
-)
+        execution = await lifecycle.dispatch(
+            Order.receive_payment_message,
+            entity_id="order-123",
+            idempotency_key="provider-message-456",
+            approved=True,
+            payment_id="pay-456",
+        )
+        result = await execution.wait()
+    finally:
+        await lifecycle.aclose()
+        await service
 
-result = await lifecycle.dispatch(
-    Order.receive_payment_message,
-    entity_id="order-123",
-    idempotency_key="provider-message-456",
-    approved=True,
-    payment_id="pay-456",
-)
+
+asyncio.run(main())
 ```
 
 Each entity must annotate `state` with an enum derived from `State`. Define its
@@ -142,10 +153,9 @@ change, and handler result.
 `lifecycle.get(Order, "order-123")` returns the latest entity and its version;
 `lifecycle.history(Order, "order-123")` returns append-only committed records.
 
-The local executor awaits the flow handler, then persists the successful
-state change in a short SQLite transaction. External effects inside a
-flow are therefore not part of that transaction and must be designed for
-retries by the application. The MVP provides no durable background execution.
+The service invokes the flow handler and commits a successful decision in a
+short SQLite transaction. External effects happen outside that transaction
+and require application-level reconciliation if interrupted.
 
 ### Standalone process scheduler
 
@@ -246,12 +256,11 @@ resolving. This policy does not integrate processes with entity flows.
 
 ### Queued DAG flows
 
-Declare the return type as `FlowPlan` and return a job composition with its
-initial input. Run `FastLifecycle.serve()` as the entry point of a service that
-can execute flows. The service discovers imported flow and job definitions,
-starts its coordinator and workers, and polls the SQLite queue for commands.
-`dispatch()` submits a command to that queue and waits for its final decision.
-Only the terminal job returns a `FlowDecision`.
+Return a `FlowPlan` with a job composition and its initial input. The same
+`dispatch()` API enqueues ordinary flows and DAGs. It returns a `FlowExecution`
+when SQLite accepts the command. The service runs the flow and either commits a
+direct decision or persists its DAG for the workers. Only the terminal DAG job
+returns a `FlowDecision`.
 
 ```python
 import asyncio
@@ -320,11 +329,12 @@ async def main() -> None:
     serving = asyncio.create_task(service.serve())
     client = FastLifecycle(storage)
     try:
-        result = await client.dispatch(
+        execution = await client.dispatch(
             Order.create,
             entity_id="order-1",
             idempotency_key="create",
         )
+        result = await execution.wait()
         print(result.outcome, result.target_state)
     finally:
         await service.aclose()
@@ -346,10 +356,11 @@ asyncio.run(main())
   This blocks while the service waits for work and resumes commands already
   in the queue. Applications embedding the service as a task can call
   `await service.aclose()` to stop claiming work and let active attempts
-  settle before awaiting the service task. A DAG command submitted while
+  settle before awaiting the service task. Use a new lifecycle instance to
+  start another service after closing it. A command submitted while
   there is no compatible service stays queued until one processes it.
-- To submit without waiting, call `await lifecycle.start(...)` and save the
-  returned command ID. Reopen it with `lifecycle.get_execution(command_id)`
+- Save the command ID from `await lifecycle.dispatch(...)` to follow its
+  progress. Reopen it with `lifecycle.get_execution(command_id)`
   and inspect its `status()` or linked `process()`. The process exposes its
   dependencies, jobs, results, attempts, and resolutions through `jobs()`.
   SQLite's `flows_for_entity()` exposes the command's `dag_process_id`.
@@ -509,12 +520,15 @@ repeated and do not establish production delivery guarantees.
 ### Flows, decisions, and invariants
 
 Flows are the public, registrable lifecycle contracts. Set `is_creation=True`
-on a flow that creates a new entity. Creation fails with
-`EntityAlreadyExistsError` when the entity exists; ordinary flows fail with
-`EntityNotFoundError` when it does not. A repeated command with the same
-idempotency key and inputs returns its original result before existence checks.
-Concurrent creation commands can both run their handlers, but at most one can
-commit a new entity. Conflicting commits raise `ConcurrentFlowError`.
+on a flow that creates a new entity. The service checks existence when it claims the command. It records
+`EntityAlreadyExistsError` for an existing entity on creation and
+`EntityNotFoundError` for a missing entity on an ordinary flow. Calling
+`wait()` on either command raises `FlowError` with the recorded details.
+A repeated command with the same idempotency key and inputs references the
+original command.
+Creation commands for the same entity run in queue order. After one creates
+the entity, later creation commands fail the existence check before calling
+their handlers.
 
 Each `dispatch` requires a non-empty `idempotency_key` identifying the command.
 Reuse that key for retries of the same flow and inputs; use a different key for
@@ -543,8 +557,8 @@ possible in memory, now raise exceptions; use `dispatch` and `transition_to`.
 
 Mark a zero-argument instance method with `@invariant`; every invariant runs
 after the resolved target state is applied and before anything is committed.
-A failed input check or invariant produces a descriptive exception and creates no successful entity,
-history, or command record.
+Invalid inputs are rejected at submission. Invariant failures are reported by
+`wait()` and leave the entity snapshot and history unchanged.
 
 ### SQLite entity snapshots
 
@@ -567,6 +581,7 @@ Schema version 9 adds the link between queued flow commands and processes, the
 process recovery policy, and audited job resolutions. Existing standalone
 processes keep their retry policy.
 
+
 Run the same explicit migration outside application startup with:
 
 ```bash
@@ -584,15 +599,29 @@ FASTLIFECYCLE_EXECUTION=local
 It validates the selected profile but does not migrate it. Errors redact URL
 credentials if a connection-like setting must be reported.
 
+### Upgrading the dispatch API
+
+`dispatch()` now returns a `FlowExecution` for every flow; `start()` is
+replaced by `dispatch()`. Start `serve()` in the application or a dedicated
+process, and call `await execution.wait()` wherever the caller needs the
+committed result. The service owns flow execution even for ordinary flows.
+
+SQLite schema v10 renames the queue's version field to `flow_version`.
+Previously queued DAGs retain their versions and can resume after migration.
+Drain ordinary commands submitted by the old caller-owned executor before
+upgrading. Legacy commands that remain pending or running require audited
+resolution because the old queue did not record the expected entity version.
+
 ### Persistence semantics and limits
 
 For one successful command, FastLifecycle atomically records the entity
 snapshot and version, the append-only history record, and the
-idempotency command/result in one SQLite transaction. A key is scoped to an
+idempotency command/result and queue completion in one SQLite transaction. A key is scoped to an
 entity type and entity ID. Repeating the same flow with identical inputs
 returns the original result with `duplicate=True`; reusing the key for another
-flow or inputs is rejected. A conflicting entity version raises
-`ConcurrentFlowError`.
+flow, flow version, inputs or expected version is rejected. An expected
+version that differs from the entity version at execution fails the command
+with a recorded `ConcurrentFlowError`.
 
 `dispatch` records a command in a SQLite queue before running its handler.
 Commands for the same entity type and ID are claimed in database insertion
@@ -602,19 +631,17 @@ commands and repeated submissions, are queryable in `fastlifecycle_flow_queue`
 and `fastlifecycle_flow_invocations`; `storage.flows_for_entity(...)` provides
 queue records by fully qualified entity type and ID. Validation rejected before
 enqueue and conflicting keys are not recorded as submissions.
-Queue records include a hostname, process ID and owner token for
-investigation. A queued DAG flow records its claimant when it starts. Process IDs can be reused and these fields alone do not prove
+Queue records include the service hostname, process ID and owner token after
+a claim. Process IDs can be reused, so these fields alone cannot establish
 that an executor has stopped.
 
-For a queued DAG flow, `dispatch` waits for the runtime to finish. For an
-ordinary flow, the dispatching task executes its own command.
-If the task or process disappears before completion, its pending or running
-record blocks later commands for that entity. An exception or cancellation
-after the handler starts is recorded as `uncertain`, because external effects
-may have occurred. A failure before handler execution is recorded as `failed`
-and does not block the queue. Failed and uncertain commands retain their
-idempotency keys. Awaiting `dispatch` waits for the command; calling the async
-function without awaiting or scheduling it does not enqueue work.
+`dispatch()` returns after accepting the command. Use `execution.wait()` to
+await its committed result or receive a `FlowError` with recorded failure
+details. Cancelling the wait leaves the command queued or running. An
+exception or cancellation after the handler starts can leave the command
+`uncertain`, because external effects may have occurred. A failure before
+handler execution is recorded as `failed` and releases the queue position.
+Failed and uncertain commands retain their idempotency keys.
 
 After confirming that the original executor has stopped and reconciling all
 possible external effects, an operator may call
@@ -628,10 +655,9 @@ resolution reasons may contain sensitive information.
 
 The queue does not intercept arbitrary external work or guarantee that a
 provider operation has completed when a handler returns. External effects
-require application-level idempotency and reconciliation. For ordinary
-`dispatch`, a crash after the entity commit but before queue settlement can
-leave a completed command blocked until manual resolution. A queued DAG flow
-commits its queue completion with its entity change.
+require application-level idempotency and reconciliation. Both direct
+decisions and terminal DAG decisions commit their queue completion with the
+entity change. Older completed commands remain readable by idempotency key.
 
 All records are regular `fastlifecycle_*` SQLite tables, so they remain
 queryable with ordinary SQL. SQLite is intended for a single local application
@@ -648,9 +674,9 @@ exactly-once, or durable external-effect claim.
   operator to verify that the old executor stopped and reconcile those effects.
 - **Database-native.** State remains visible and operable in ordinary SQLite
   tables in the current release.
-- **Explicit boundaries.** Successful local state changes are atomic in
-  SQLite; durable background delivery and external-effect recovery are not yet
-  provided.
+- **Explicit boundaries.** SQLite persists queued commands and successful
+  state changes. Reconciliation of interrupted external effects belongs to
+  the application.
 - **Transactional flow acceptance.** A resolved state change, its audit
   record, and its command result are persisted atomically.
 - **DX-first and typed.** Type hints, decorators, validation, documentation,

@@ -10,13 +10,14 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from fastlifecycle.domain.entity import Flow, JobDefinition, _loaded_flows, _loaded_jobs
 from fastlifecycle.domain.errors import FlowError
-from fastlifecycle.execution.flow_plan import FlowPlan
 from fastlifecycle.execution.scheduler import LeaseLostError, Scheduler, Worker
 
 from .flow_dag import FlowCoordinator
 
 if TYPE_CHECKING:
     from fastlifecycle.persistence.sqlite import SQLiteStorage
+
+    from .ports import Execution
 
 _LOG = logging.getLogger(__name__)
 _POLL_INTERVAL = 0.1
@@ -41,9 +42,7 @@ def _unique_definitions(
 class _DiscoveredCoordinator(FlowCoordinator):
     def _available_flows(self) -> dict[tuple[str, str, str], Flow]:
         return _unique_definitions(
-            (self._key(flow, flow.definition_version), flow)
-            for flow in _loaded_flows()
-            if flow.input_hints.get("return") is FlowPlan
+            (self._key(flow, flow.definition_version), flow) for flow in _loaded_flows()
         )
 
 
@@ -59,9 +58,11 @@ class _DiscoveredScheduler(Scheduler):
 class FlowRuntime:
     """Run the coordinator and workers for the lifetime of the application loop."""
 
-    def __init__(self, storage: SQLiteStorage) -> None:
+    def __init__(self, storage: SQLiteStorage, execution: Execution) -> None:
         self._storage = storage
-        self.coordinator = _DiscoveredCoordinator(_DiscoveredScheduler(storage))
+        self.coordinator = _DiscoveredCoordinator(
+            _DiscoveredScheduler(storage), execution
+        )
         self._stop: asyncio.Event | None = None
         self._stopped: asyncio.Event | None = None
 
@@ -69,7 +70,7 @@ class FlowRuntime:
         version = flow.definition_version
         key = self.coordinator._key(flow, version)
         if self.coordinator._available_flows().get(key) is not flow:
-            raise FlowError(f"More than one DAG flow defines the identity {key!r}.")
+            raise FlowError(f"More than one flow defines the identity {key!r}.")
         return version
 
     async def serve(self) -> None:
@@ -80,6 +81,7 @@ class FlowRuntime:
         stopped = self._stopped = asyncio.Event()
         scheduler = self.coordinator.scheduler
         daemons = (
+            self.coordinator.run_one,
             self.coordinator.run_one,
             Worker(scheduler).run_one,
             Worker(scheduler).run_one,
@@ -108,7 +110,7 @@ class FlowRuntime:
                     continue
             except (LeaseLostError, OperationalError):
                 _LOG.warning(
-                    "DAG runtime will retry polling after an error.", exc_info=True
+                    "Flow runtime will retry polling after an error.", exc_info=True
                 )
             try:
                 await asyncio.wait_for(stop.wait(), timeout=_POLL_INTERVAL)
