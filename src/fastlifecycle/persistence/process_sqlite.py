@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -11,6 +12,7 @@ from fastlifecycle.domain.serialization import decode_json, encode_json
 from fastlifecycle.execution.planning import Plan, evaluate
 
 if TYPE_CHECKING:
+    from fastlifecycle.execution.scheduler import ProcessJob
     from fastlifecycle.persistence.sqlite import SQLiteStorage
 
 _NOW = "((julianday('now') - 2440587.5) * 86400.0)"
@@ -61,6 +63,8 @@ class Claim:
     token: str
     attempt: int
     input: Any
+    linked: bool
+    final: bool
 
 
 class SQLiteProcessStorage:
@@ -69,9 +73,29 @@ class SQLiteProcessStorage:
     def __init__(self, storage: SQLiteStorage) -> None:
         self.storage = storage
 
-    def schedule(self, plan: Plan, value: object, key: str | None) -> str:
+    def schedule(
+        self, plan: Plan, value: object, key: str | None, recovery_policy: str = "retry"
+    ) -> str:
         """Atomically persist a graph and reject conflicting idempotency keys."""
         self.storage.check_compatible()
+        with self.storage._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                process_id = self._insert(db, plan, value, key, recovery_policy)
+                db.execute("COMMIT")
+                return process_id
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+
+    @staticmethod
+    def _insert(
+        db: sqlite3.Connection,
+        plan: Plan,
+        value: object,
+        key: str | None,
+        recovery_policy: str,
+    ) -> str:
         input_json = encode_json(value)
         graph_json = encode_json(
             [
@@ -81,89 +105,100 @@ class SQLiteProcessStorage:
         )
         output_json = encode_json(plan.output_expression)
         process_id = uuid.uuid4().hex
-        with self.storage._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            try:
-                if key is not None:
-                    existing = db.execute(
-                        "SELECT * FROM fastlifecycle_processes WHERE idempotency_key=?",
-                        (key,),
-                    ).fetchone()
-                    if existing is not None:
-                        if (
-                            existing["input_json"],
-                            existing["graph_json"],
-                            existing["output_expr"],
-                        ) != (input_json, graph_json, output_json):
-                            raise ValueError(
-                                "Idempotency key belongs to a different process"
-                            )
-                        db.execute("COMMIT")
-                        return str(existing["id"])
-                db.execute(
-                    "INSERT INTO fastlifecycle_processes "
-                    "(id,input_json,graph_json,output_expr,status,idempotency_key) "
-                    "VALUES (?,?,?,?,'pending',?)",
-                    (process_id, input_json, graph_json, output_json, key),
-                )
-                ids: list[int] = []
-                for ordinal, job in enumerate(plan.jobs):
-                    row = db.execute(
-                        "INSERT INTO fastlifecycle_process_jobs "
-                        "(process_id,ordinal,name,version,input_expr,status,attempts) "
-                        "VALUES (?,?,?,?,?,'pending',0)",
-                        (
-                            process_id,
-                            ordinal,
-                            job.name,
-                            job.version,
-                            encode_json(job.input_expression),
-                        ),
-                    )
-                    assert row.lastrowid is not None
-                    ids.append(row.lastrowid)
-                    db.executemany(
-                        "INSERT INTO fastlifecycle_process_dependencies VALUES (?,?)",
-                        [(row.lastrowid, ids[dep]) for dep in job.dependencies],
-                    )
-                db.execute("COMMIT")
-                return process_id
-            except BaseException:
-                db.execute("ROLLBACK")
-                raise
+        if key is not None:
+            existing = db.execute(
+                "SELECT * FROM fastlifecycle_processes WHERE idempotency_key=?",
+                (key,),
+            ).fetchone()
+            if existing is not None:
+                if (
+                    existing["input_json"],
+                    existing["graph_json"],
+                    existing["output_expr"],
+                    existing["recovery_policy"],
+                ) != (input_json, graph_json, output_json, recovery_policy):
+                    raise ValueError("Idempotency key belongs to a different process")
+                return str(existing["id"])
+        db.execute(
+            "INSERT INTO fastlifecycle_processes "
+            "(id,input_json,graph_json,output_expr,status,idempotency_key,"
+            "recovery_policy) VALUES (?,?,?,?,'pending',?,?)",
+            (
+                process_id,
+                input_json,
+                graph_json,
+                output_json,
+                key,
+                recovery_policy,
+            ),
+        )
+        ids: list[int] = []
+        for ordinal, job in enumerate(plan.jobs):
+            row = db.execute(
+                "INSERT INTO fastlifecycle_process_jobs "
+                "(process_id,ordinal,name,version,input_expr,status,attempts) "
+                "VALUES (?,?,?,?,?,'pending',0)",
+                (
+                    process_id,
+                    ordinal,
+                    job.name,
+                    job.version,
+                    encode_json(job.input_expression),
+                ),
+            )
+            assert row.lastrowid is not None
+            ids.append(row.lastrowid)
+            db.executemany(
+                "INSERT INTO fastlifecycle_process_dependencies VALUES (?,?)",
+                [(row.lastrowid, ids[dep]) for dep in job.dependencies],
+            )
+        return process_id
 
-    def claim(self, registered: set[tuple[str, str]], duration: float) -> Claim | None:
+    def claim(
+        self,
+        registered: set[tuple[str, str]],
+        duration: float,
+        *,
+        linked_only: bool = False,
+    ) -> Claim | None:
         """Claim one ready or expired job in a SQLite write transaction."""
         with self.storage._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             try:
-                # Failed parallel branches may still hold running leases. Once those
-                # expire, close their attempts without scheduling them again.
-                db.execute(
-                    "UPDATE fastlifecycle_process_attempts SET status='abandoned', "
-                    f"finished_at={_NOW} WHERE status='running' AND job_id IN "
-                    "(SELECT j.id FROM fastlifecycle_process_jobs j "
-                    "JOIN fastlifecycle_processes p ON p.id=j.process_id "
-                    "WHERE p.status='failed' AND j.status='running' "
-                    f"AND j.lease_until<={_NOW})"
-                )
-                db.execute(
-                    "UPDATE fastlifecycle_process_jobs "
-                    "SET status='blocked',token=NULL, "
-                    f"lease_until=NULL WHERE status='running' AND lease_until<={_NOW} "
-                    "AND process_id IN (SELECT id FROM fastlifecycle_processes "
-                    "WHERE status='failed')"
-                )
+                now = self._expire_manual_jobs(db, linked_only=linked_only)
+                if not linked_only:
+                    # For retryable processes, close expired siblings of failed jobs.
+                    db.execute(
+                        "UPDATE fastlifecycle_process_attempts SET status='abandoned', "
+                        "finished_at=? WHERE status='running' AND job_id IN "
+                        "(SELECT j.id FROM fastlifecycle_process_jobs j "
+                        "JOIN fastlifecycle_processes p ON p.id=j.process_id "
+                        "WHERE p.status='failed' AND p.recovery_policy='retry' "
+                        "AND j.status='running' AND j.lease_until<=?)",
+                        (now, now),
+                    )
+                    db.execute(
+                        "UPDATE fastlifecycle_process_jobs "
+                        "SET status='blocked',token=NULL, "
+                        "lease_until=NULL WHERE status='running' AND lease_until<=? "
+                        "AND process_id IN (SELECT id FROM fastlifecycle_processes "
+                        "WHERE status='failed' AND recovery_policy='retry')",
+                        (now,),
+                    )
                 rows = db.execute(
-                    "SELECT j.*,p.input_json FROM fastlifecycle_process_jobs j "
+                    "SELECT j.*,p.input_json,p.output_expr,l.command_id "
+                    "FROM fastlifecycle_process_jobs j "
                     "JOIN fastlifecycle_processes p ON p.id=j.process_id "
+                    "LEFT JOIN fastlifecycle_flow_dags l ON l.dag_id=p.id "
                     "WHERE p.status IN ('pending','running') AND "
+                    "(NOT ? OR l.command_id IS NOT NULL) AND "
                     "(j.status='pending' OR (j.status='running' "
-                    f"AND j.lease_until<={_NOW})) "
+                    "AND p.recovery_policy='retry' AND j.lease_until<=?)) "
                     "AND NOT EXISTS (SELECT 1 FROM "
                     "fastlifecycle_process_dependencies d "
                     "JOIN fastlifecycle_process_jobs dep ON dep.id=d.dependency_id "
-                    "WHERE d.job_id=j.id AND dep.status!='succeeded') ORDER BY j.id"
+                    "WHERE d.job_id=j.id AND dep.status!='succeeded') ORDER BY j.id",
+                    (linked_only, now),
                 )
                 row = next(
                     (r for r in rows if (r["name"], r["version"]) in registered), None
@@ -198,8 +233,7 @@ class SQLiteProcessStorage:
                     decode_json(row["input_json"]),
                     results,
                 )
-                db.execute("COMMIT")
-                return Claim(
+                claim = Claim(
                     int(row["id"]),
                     str(row["process_id"]),
                     str(row["name"]),
@@ -207,10 +241,46 @@ class SQLiteProcessStorage:
                     token,
                     number,
                     value,
+                    row["command_id"] is not None,
+                    decode_json(row["output_expr"]) == {"job": row["ordinal"]},
                 )
+                db.execute("COMMIT")
+                return claim
             except BaseException:
                 db.execute("ROLLBACK")
                 raise
+
+    @staticmethod
+    def _expire_manual_jobs(
+        db: sqlite3.Connection, *, linked_only: bool = False
+    ) -> float:
+        now = float(db.execute(f"SELECT {_NOW}").fetchone()[0])
+        db.execute(
+            "UPDATE fastlifecycle_process_attempts SET status='uncertain', "
+            "finished_at=? WHERE status='running' AND job_id IN "
+            "(SELECT j.id FROM fastlifecycle_process_jobs j "
+            "JOIN fastlifecycle_processes p ON p.id=j.process_id "
+            "WHERE p.recovery_policy='manual' AND j.status='running' "
+            "AND j.lease_until<=? AND (NOT ? OR p.id IN "
+            "(SELECT dag_id FROM fastlifecycle_flow_dags)))",
+            (now, now, linked_only),
+        )
+        db.execute(
+            "UPDATE fastlifecycle_process_jobs SET status='uncertain', "
+            "token=NULL,lease_until=NULL WHERE status='running' "
+            "AND lease_until<=? AND process_id IN "
+            "(SELECT id FROM fastlifecycle_processes "
+            "WHERE recovery_policy='manual' AND (NOT ? OR id IN "
+            "(SELECT dag_id FROM fastlifecycle_flow_dags)))",
+            (now, linked_only),
+        )
+        db.execute(
+            "UPDATE fastlifecycle_processes SET status='uncertain' "
+            "WHERE status IN ('pending','running') AND id IN "
+            "(SELECT process_id FROM fastlifecycle_process_jobs "
+            "WHERE status='uncertain')"
+        )
+        return now
 
     @staticmethod
     def _results(db: sqlite3.Connection, process_id: str) -> dict[int, Any]:
@@ -268,29 +338,103 @@ class SQLiteProcessStorage:
                         (claim.process_id,),
                     )
                 else:
-                    remaining = db.execute(
-                        "SELECT 1 FROM fastlifecycle_process_jobs WHERE process_id=? "
-                        "AND status!='succeeded' LIMIT 1",
-                        (claim.process_id,),
-                    ).fetchone()
-                    if remaining is None:
-                        process = db.execute(
-                            "SELECT input_json,output_expr FROM "
-                            "fastlifecycle_processes WHERE id=?",
-                            (claim.process_id,),
-                        ).fetchone()
-                        output = evaluate(
-                            decode_json(process["output_expr"]),
-                            decode_json(process["input_json"]),
-                            self._results(db, claim.process_id),
-                        )
-                        db.execute(
-                            "UPDATE fastlifecycle_processes SET status='succeeded', "
-                            "result_json=? WHERE id=?",
-                            (encode_json(output), claim.process_id),
-                        )
+                    self._complete_if_ready(db, claim.process_id)
                 db.execute("COMMIT")
                 return True
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+
+    @classmethod
+    def _complete_if_ready(cls, db: sqlite3.Connection, process_id: str) -> None:
+        remaining = db.execute(
+            "SELECT 1 FROM fastlifecycle_process_jobs WHERE process_id=? "
+            "AND status!='succeeded' LIMIT 1",
+            (process_id,),
+        ).fetchone()
+        if remaining is not None:
+            return
+        process = db.execute(
+            "SELECT input_json,output_expr FROM fastlifecycle_processes WHERE id=?",
+            (process_id,),
+        ).fetchone()
+        output = evaluate(
+            decode_json(process["output_expr"]),
+            decode_json(process["input_json"]),
+            cls._results(db, process_id),
+        )
+        db.execute(
+            "UPDATE fastlifecycle_processes SET status='succeeded', result_json=? "
+            "WHERE id=? AND status!='failed'",
+            (encode_json(output), process_id),
+        )
+
+    def resolve_uncertain(
+        self,
+        process_id: str,
+        job_id: int,
+        *,
+        actor: str,
+        reason: str,
+        action: str,
+        result: object = None,
+        validate_output: Callable[[str, str, object, bool], object] | None = None,
+    ) -> None:
+        """Resolve an uncertain job after verifying the previous executor stopped."""
+        if not actor.strip() or not reason.strip():
+            raise ValueError("An actor and reason are required for job resolution.")
+        if action not in {"retry", "result"}:
+            raise ValueError("Resolution action must be 'retry' or 'result'.")
+        with self.storage._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                row = db.execute(
+                    "SELECT j.status,j.ordinal,j.name,j.version,p.output_expr, "
+                    "l.command_id, "
+                    "p.status AS process_status FROM "
+                    "fastlifecycle_process_jobs j JOIN fastlifecycle_processes p "
+                    "ON p.id=j.process_id LEFT JOIN fastlifecycle_flow_dags l "
+                    "ON l.dag_id=p.id WHERE j.id=? AND j.process_id=?",
+                    (job_id, process_id),
+                ).fetchone()
+                if row is None or row["status"] != "uncertain":
+                    raise ValueError(f"Process job {job_id} is not uncertain.")
+                if action == "retry" and row["process_status"] == "failed":
+                    raise ValueError("Cannot retry a job of a failed process.")
+                encoded = None
+                if action == "result":
+                    if row["command_id"] is not None:
+                        if validate_output is None:
+                            raise ValueError(
+                                "Open the process through a registered scheduler."
+                            )
+                        final = decode_json(row["output_expr"]) == {
+                            "job": row["ordinal"]
+                        }
+                        result = validate_output(
+                            row["name"], row["version"], result, final
+                        )
+                    encoded = encode_json(result)
+                db.execute(
+                    "UPDATE fastlifecycle_process_jobs SET status=?,result_json=? "
+                    "WHERE id=?",
+                    ("pending" if action == "retry" else "succeeded", encoded, job_id),
+                )
+                db.execute(
+                    "INSERT INTO fastlifecycle_process_resolutions "
+                    "(job_id,actor,reason,action,result_json,created_at) "
+                    f"VALUES (?,?,?,?,?,{_NOW})",
+                    (job_id, actor, reason, action, encoded),
+                )
+                db.execute(
+                    "UPDATE fastlifecycle_processes SET status='running' "
+                    "WHERE id=? AND status='uncertain' AND NOT EXISTS "
+                    "(SELECT 1 FROM fastlifecycle_process_jobs "
+                    "WHERE process_id=? AND status='uncertain')",
+                    (process_id, process_id),
+                )
+                self._complete_if_ready(db, process_id)
+                db.execute("COMMIT")
             except BaseException:
                 db.execute("ROLLBACK")
                 raise
@@ -309,3 +453,91 @@ class SQLiteProcessStorage:
             decode_json(row["result_json"]) if row["result_json"] is not None else None
         )
         return str(row["status"]), result, row["error"]
+
+    def jobs(self, process_id: str) -> list[ProcessJob]:
+        """Read the graph and attempts in one consistent database snapshot."""
+        from fastlifecycle.execution.scheduler import (
+            ProcessAttempt,
+            ProcessJob,
+            ProcessResolution,
+        )
+
+        with self.storage._connect() as db:
+            db.execute("BEGIN")
+            try:
+                if (
+                    db.execute(
+                        "SELECT 1 FROM fastlifecycle_processes WHERE id=?",
+                        (process_id,),
+                    ).fetchone()
+                    is None
+                ):
+                    raise KeyError(process_id)
+                rows = db.execute(
+                    "SELECT * FROM fastlifecycle_process_jobs "
+                    "WHERE process_id=? ORDER BY ordinal",
+                    (process_id,),
+                ).fetchall()
+                result = []
+                for row in rows:
+                    dependencies = db.execute(
+                        "SELECT dep.ordinal FROM fastlifecycle_process_dependencies d "
+                        "JOIN fastlifecycle_process_jobs dep ON dep.id=d.dependency_id "
+                        "WHERE d.job_id=? ORDER BY dep.ordinal",
+                        (row["id"],),
+                    ).fetchall()
+                    attempts = db.execute(
+                        "SELECT * FROM fastlifecycle_process_attempts "
+                        "WHERE job_id=? ORDER BY number",
+                        (row["id"],),
+                    ).fetchall()
+                    resolutions = db.execute(
+                        "SELECT * FROM fastlifecycle_process_resolutions "
+                        "WHERE job_id=? ORDER BY id",
+                        (row["id"],),
+                    )
+                    result.append(
+                        ProcessJob(
+                            id=int(row["id"]),
+                            ordinal=int(row["ordinal"]),
+                            name=str(row["name"]),
+                            version=str(row["version"]),
+                            status=str(row["status"]),
+                            dependencies=tuple(
+                                int(dep["ordinal"]) for dep in dependencies
+                            ),
+                            result=(
+                                decode_json(row["result_json"])
+                                if row["result_json"] is not None
+                                else None
+                            ),
+                            error=row["error"],
+                            attempts=tuple(
+                                ProcessAttempt(
+                                    number=int(attempt["number"]),
+                                    status=str(attempt["status"]),
+                                    started_at=float(attempt["started_at"]),
+                                    finished_at=attempt["finished_at"],
+                                    error=attempt["error"],
+                                )
+                                for attempt in attempts
+                            ),
+                            resolutions=tuple(
+                                ProcessResolution(
+                                    actor=str(item["actor"]),
+                                    reason=str(item["reason"]),
+                                    action=str(item["action"]),
+                                    result=decode_json(item["result_json"])
+                                    if item["result_json"] is not None
+                                    else None,
+                                    created_at=float(item["created_at"]),
+                                )
+                                for item in resolutions
+                            ),
+                        )
+                    )
+                db.execute("COMMIT")
+                return result
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise

@@ -9,18 +9,16 @@ from pathlib import Path
 from typing import TypeVar
 
 import pytest
+from flow_support import dispatch_and_wait
 
 from fastlifecycle import (
     SCHEMA_VERSION,
-    ConcurrentFlowError,
     Entity,
-    EntityAlreadyExistsError,
-    EntityNotFoundError,
     FastLifecycle,
+    FlowError,
     FlowInputError,
     IdempotencyConflictError,
     InvalidFlowDecisionError,
-    InvariantError,
     LocalExecution,
     SchemaNotReadyError,
     SQLiteSettings,
@@ -97,7 +95,8 @@ def run(awaitable: Awaitable[Result]) -> Result:
 
 def test_flow_resolves_and_persists_its_transition(lifecycle: FastLifecycle) -> None:
     result = run(
-        lifecycle.dispatch(
+        dispatch_and_wait(
+            lifecycle,
             Invoice.receive_payment,
             entity_id="invoice-1",
             approved=True,
@@ -122,7 +121,8 @@ def test_flow_resolves_and_persists_its_transition(lifecycle: FastLifecycle) -> 
 
 def test_stay_is_an_accepted_audited_outcome(lifecycle: FastLifecycle) -> None:
     result = run(
-        lifecycle.dispatch(
+        dispatch_and_wait(
+            lifecycle,
             Invoice.receive_payment,
             entity_id="invoice-1",
             approved=False,
@@ -146,7 +146,8 @@ def test_duplicate_flow_returns_canonical_result_without_new_history(
     lifecycle: FastLifecycle,
 ) -> None:
     first = run(
-        lifecycle.dispatch(
+        dispatch_and_wait(
+            lifecycle,
             Invoice.receive_payment,
             entity_id="invoice-1",
             approved=True,
@@ -155,7 +156,8 @@ def test_duplicate_flow_returns_canonical_result_without_new_history(
         )
     )
     duplicate = run(
-        lifecycle.dispatch(
+        dispatch_and_wait(
+            lifecycle,
             Invoice.receive_payment,
             entity_id="invoice-1",
             approved=True,
@@ -173,7 +175,8 @@ def test_reused_key_for_different_flow_input_is_rejected(
     lifecycle: FastLifecycle,
 ) -> None:
     run(
-        lifecycle.dispatch(
+        dispatch_and_wait(
+            lifecycle,
             Invoice.receive_payment,
             entity_id="invoice-1",
             approved=True,
@@ -183,7 +186,8 @@ def test_reused_key_for_different_flow_input_is_rejected(
     )
     with pytest.raises(IdempotencyConflictError):
         run(
-            lifecycle.dispatch(
+            dispatch_and_wait(
+                lifecycle,
                 Invoice.receive_payment,
                 entity_id="invoice-1",
                 approved=True,
@@ -196,16 +200,18 @@ def test_reused_key_for_different_flow_input_is_rejected(
 def test_rejections_leave_no_accepted_flow_record(lifecycle: FastLifecycle) -> None:
     with pytest.raises(FlowInputError):
         run(
-            lifecycle.dispatch(
+            dispatch_and_wait(
+                lifecycle,
                 Invoice.cancel,
                 entity_id="invoice-1",
                 idempotency_key="test-test_lifecycle-197",
             )
         )
 
-    with pytest.raises(EntityNotFoundError):
+    with pytest.raises(FlowError, match="EntityNotFoundError"):
         run(
-            lifecycle.dispatch(
+            dispatch_and_wait(
+                lifecycle,
                 RefreshableInvoice.receive_message,
                 entity_id="missing",
                 note="x",
@@ -217,16 +223,18 @@ def test_rejections_leave_no_accepted_flow_record(lifecycle: FastLifecycle) -> N
 
 def test_state_and_version_conflicts_are_actionable(lifecycle: FastLifecycle) -> None:
     run(
-        lifecycle.dispatch(
+        dispatch_and_wait(
+            lifecycle,
             Invoice.cancel,
             entity_id="invoice-1",
             reason="nope",
             idempotency_key="test-test_lifecycle-209",
         )
     )
-    with pytest.raises(EntityAlreadyExistsError):
+    with pytest.raises(FlowError, match="EntityAlreadyExistsError"):
         run(
-            lifecycle.dispatch(
+            dispatch_and_wait(
+                lifecycle,
                 Invoice.cancel,
                 entity_id="invoice-1",
                 reason="again",
@@ -234,15 +242,17 @@ def test_state_and_version_conflicts_are_actionable(lifecycle: FastLifecycle) ->
             )
         )
     run(
-        lifecycle.dispatch(
+        dispatch_and_wait(
+            lifecycle,
             RefreshableInvoice.create,
             entity_id="invoice-1",
             idempotency_key="test-test_lifecycle-212",
         )
     )
-    with pytest.raises(ConcurrentFlowError):
+    with pytest.raises(FlowError, match="ConcurrentFlowError"):
         run(
-            lifecycle.dispatch(
+            dispatch_and_wait(
+                lifecycle,
                 RefreshableInvoice.receive_message,
                 entity_id="invoice-1",
                 note="old",
@@ -275,33 +285,37 @@ def test_invalid_decisions_and_direct_state_mutation_do_not_commit(
         def wrong_target(self) -> object:
             return transition_to("approved", outcome="invalid")
 
-    with pytest.raises(InvalidFlowDecisionError, match="must return"):
+    with pytest.raises(FlowError, match="must return"):
         run(
-            lifecycle.dispatch(
+            dispatch_and_wait(
+                lifecycle,
                 Broken.no_decision,
                 entity_id="invoice-1",
                 idempotency_key="test-test_lifecycle-248",
             )
         )
-    with pytest.raises(InvalidFlowDecisionError, match="modified state"):
+    with pytest.raises(FlowError, match="modified state"):
         run(
-            lifecycle.dispatch(
+            dispatch_and_wait(
+                lifecycle,
                 Broken.direct_mutation,
                 entity_id="invoice-2",
                 idempotency_key="test-test_lifecycle-250",
             )
         )
-    with pytest.raises(InvalidFlowDecisionError, match="non-empty outcome"):
+    with pytest.raises(FlowError, match="non-empty outcome"):
         run(
-            lifecycle.dispatch(
+            dispatch_and_wait(
+                lifecycle,
                 Broken.missing_outcome,
                 entity_id="invoice-3",
                 idempotency_key="test-test_lifecycle-252",
             )
         )
-    with pytest.raises(InvalidFlowDecisionError, match="does not match"):
+    with pytest.raises(FlowError, match="does not match"):
         run(
-            lifecycle.dispatch(
+            dispatch_and_wait(
+                lifecycle,
                 Broken.wrong_target,
                 entity_id="invoice-4",
                 idempotency_key="test-test_lifecycle-254",
@@ -341,9 +355,10 @@ def test_invariant_failure_does_not_commit(tmp_path: Path) -> None:
     storage = SQLiteStorage(tmp_path / "broken.db")
     storage.migrate()
     local = FastLifecycle(storage)
-    with pytest.raises(InvariantError):
+    with pytest.raises(FlowError, match="InvariantError"):
         run(
-            local.dispatch(
+            dispatch_and_wait(
+                local,
                 BrokenInvoice.receive,
                 entity_id="invoice-1",
                 idempotency_key="test-test_lifecycle-290",
@@ -357,7 +372,8 @@ def test_type_validation_and_entity_construction_errors(
 ) -> None:
     with pytest.raises(FlowInputError, match="approved"):
         run(
-            lifecycle.dispatch(
+            dispatch_and_wait(
+                lifecycle,
                 Invoice.receive_payment,
                 entity_id="bad-input",
                 approved="yes",
@@ -382,14 +398,16 @@ def test_flow_without_state_filter_updates_existing_entity(
     lifecycle: FastLifecycle,
 ) -> None:
     run(
-        lifecycle.dispatch(
+        dispatch_and_wait(
+            lifecycle,
             RefreshableInvoice.create,
             entity_id="invoice-1",
             idempotency_key="test-test_lifecycle-322",
         )
     )
     first = run(
-        lifecycle.dispatch(
+        dispatch_and_wait(
+            lifecycle,
             RefreshableInvoice.receive_message,
             entity_id="invoice-1",
             note="first",
@@ -397,7 +415,8 @@ def test_flow_without_state_filter_updates_existing_entity(
         )
     )
     second = run(
-        lifecycle.dispatch(
+        dispatch_and_wait(
+            lifecycle,
             RefreshableInvoice.receive_message,
             entity_id="invoice-1",
             note="again",
@@ -437,14 +456,16 @@ def test_direct_flow_calls_cannot_execute_handlers(lifecycle: FastLifecycle) -> 
     assert calls == []
     assert lifecycle.get(Direct, "one") is None
     run(
-        lifecycle.dispatch(
+        dispatch_and_wait(
+            lifecycle,
             Direct.sync_handler,
             entity_id="one",
             idempotency_key="test-test_lifecycle-365",
         )
     )
     run(
-        lifecycle.dispatch(
+        dispatch_and_wait(
+            lifecycle,
             Direct.async_handler,
             entity_id="one",
             idempotency_key="test-test_lifecycle-366",
@@ -457,7 +478,8 @@ def test_state_cannot_be_assigned_or_deleted_on_loaded_entity(
     lifecycle: FastLifecycle,
 ) -> None:
     run(
-        lifecycle.dispatch(
+        dispatch_and_wait(
+            lifecycle,
             Invoice.cancel,
             entity_id="one",
             reason="cancel",
@@ -487,10 +509,10 @@ def test_state_changes_in_invariants_are_rejected(lifecycle: FastLifecycle) -> N
             self.__dict__["state"] = State.CANCELLED
             return True
 
-    with pytest.raises(InvalidFlowDecisionError, match=r"Invariant.*modified state"):
+    with pytest.raises(FlowError, match=r"Invariant.*modified state"):
         run(
-            lifecycle.dispatch(
-                BadInvariant.receive, entity_id="one", idempotency_key="key"
+            dispatch_and_wait(
+                lifecycle, BadInvariant.receive, entity_id="one", idempotency_key="key"
             )
         )
     assert lifecycle.get(BadInvariant, "one") is None
@@ -529,15 +551,17 @@ def test_flow_sources_must_belong_to_entity_state_enum(
             return stay(outcome="ok")
 
     run(
-        lifecycle.dispatch(
+        dispatch_and_wait(
+            lifecycle,
             InvalidSource.create,
             entity_id="one",
             idempotency_key="test-test_lifecycle-438",
         )
     )
-    with pytest.raises(FlowInputError, match="source states from State"):
+    with pytest.raises(FlowError, match="source states from State"):
         run(
-            lifecycle.dispatch(
+            dispatch_and_wait(
+                lifecycle,
                 InvalidSource.receive,
                 entity_id="one",
                 idempotency_key="test-test_lifecycle-440",
@@ -551,7 +575,8 @@ def test_state_enum_survives_sqlite_reload(tmp_path: Path) -> None:
     storage = SQLiteStorage(path)
     storage.migrate()
     run(
-        FastLifecycle(storage).dispatch(
+        dispatch_and_wait(
+            FastLifecycle(storage),
             Invoice.cancel,
             entity_id="one",
             reason="test",
@@ -586,15 +611,23 @@ def test_nested_flow_call_cannot_bypass_dispatch(lifecycle: FastLifecycle) -> No
         def outer(self) -> object:
             return self.inner()
 
-    with pytest.raises(FlowInputError, match=r"lifecycle\.dispatch"):
-        run(lifecycle.dispatch(Nested.outer, entity_id="one", idempotency_key="key"))
+    with pytest.raises(FlowError, match=r"lifecycle\.dispatch"):
+        run(
+            dispatch_and_wait(
+                lifecycle, Nested.outer, entity_id="one", idempotency_key="key"
+            )
+        )
     assert calls == []
     assert lifecycle.get(Nested, "one") is None
     result = run(
-        lifecycle.dispatch(Nested.inner, entity_id="two", idempotency_key="key")
+        dispatch_and_wait(
+            lifecycle, Nested.inner, entity_id="two", idempotency_key="key"
+        )
     )
     duplicate = run(
-        lifecycle.dispatch(Nested.inner, entity_id="two", idempotency_key="key")
+        dispatch_and_wait(
+            lifecycle, Nested.inner, entity_id="two", idempotency_key="key"
+        )
     )
     assert result.version == 1
     assert duplicate.duplicate
@@ -617,12 +650,19 @@ def test_rejected_state_tampering_preserves_existing_snapshot(
             return stay(outcome="invalid")
 
     run(
-        lifecycle.dispatch(
-            Existing.approve, entity_id="one", idempotency_key="test-test_lifecycle-507"
+        dispatch_and_wait(
+            lifecycle,
+            Existing.approve,
+            entity_id="one",
+            idempotency_key="test-test_lifecycle-507",
         )
     )
-    with pytest.raises(InvalidFlowDecisionError, match="modified state directly"):
-        run(lifecycle.dispatch(Existing.tamper, entity_id="one", idempotency_key="key"))
+    with pytest.raises(FlowError, match="modified state directly"):
+        run(
+            dispatch_and_wait(
+                lifecycle, Existing.tamper, entity_id="one", idempotency_key="key"
+            )
+        )
     entity, version = lifecycle.get(Existing, "one") or pytest.fail("missing")
     assert (entity.state, version) == (State.APPROVED, 1)
     assert len(lifecycle.history(Existing, "one")) == 1
@@ -636,9 +676,10 @@ def test_unserializable_result_rolls_back(lifecycle: FastLifecycle) -> None:
         def receive(self) -> object:
             return stay(outcome="accepted", result=object())
 
-    with pytest.raises(TypeError, match="JSON-compatible"):
+    with pytest.raises(FlowError, match="JSON-compatible"):
         run(
-            lifecycle.dispatch(
+            dispatch_and_wait(
+                lifecycle,
                 InvalidResult.receive,
                 entity_id="one",
                 idempotency_key="test-test_lifecycle-524",
@@ -713,6 +754,16 @@ def test_migration_validation_and_forward_compatibility(tmp_path: Path) -> None:
 
 def _downgrade_entity_state_to_v7(path: Path) -> None:
     with sqlite3.connect(path) as connection:
+        connection.executescript(
+            """
+            DROP TABLE fastlifecycle_flow_dags;
+            DROP INDEX fastlifecycle_flow_dag_queue_idx;
+            ALTER TABLE fastlifecycle_flow_queue DROP COLUMN flow_version;
+            ALTER TABLE fastlifecycle_flow_queue DROP COLUMN expected_version;
+            DROP TABLE fastlifecycle_process_resolutions;
+            ALTER TABLE fastlifecycle_processes DROP COLUMN recovery_policy;
+            """
+        )
         connection.execute(
             "ALTER TABLE fastlifecycle_entities RENAME COLUMN state TO state_json"
         )
@@ -728,8 +779,8 @@ def test_migrate_v7_state_preserves_snapshot_and_history(tmp_path: Path) -> None
     storage.migrate()
     lifecycle = FastLifecycle(storage)
     run(
-        lifecycle.dispatch(
-            RefreshableInvoice.create, entity_id="one", idempotency_key="c"
+        dispatch_and_wait(
+            lifecycle, RefreshableInvoice.create, entity_id="one", idempotency_key="c"
         )
     )
     _downgrade_entity_state_to_v7(path)
@@ -747,7 +798,8 @@ def test_migrate_v7_state_preserves_snapshot_and_history(tmp_path: Path) -> None
     assert restored[0].state is State.DRAFT
     assert len(lifecycle.history(RefreshableInvoice, "one")) == 1
     run(
-        lifecycle.dispatch(
+        dispatch_and_wait(
+            lifecycle,
             RefreshableInvoice.receive_message,
             entity_id="one",
             idempotency_key="n",
@@ -777,8 +829,11 @@ def test_v7_state_migration_rejects_invalid_data_and_rolls_back(
     storage = SQLiteStorage(path)
     storage.migrate()
     run(
-        FastLifecycle(storage).dispatch(
-            RefreshableInvoice.create, entity_id="one", idempotency_key="c"
+        dispatch_and_wait(
+            FastLifecycle(storage),
+            RefreshableInvoice.create,
+            entity_id="one",
+            idempotency_key="c",
         )
     )
     _downgrade_entity_state_to_v7(path)
@@ -806,8 +861,8 @@ def test_inconsistent_state_is_detected_on_read(tmp_path: Path) -> None:
     storage.migrate()
     lifecycle = FastLifecycle(storage)
     run(
-        lifecycle.dispatch(
-            RefreshableInvoice.create, entity_id="one", idempotency_key="c"
+        dispatch_and_wait(
+            lifecycle, RefreshableInvoice.create, entity_id="one", idempotency_key="c"
         )
     )
     with sqlite3.connect(path) as connection:
@@ -833,12 +888,20 @@ def test_state_text_tracks_transition_and_duplicate(tmp_path: Path) -> None:
     storage = SQLiteStorage(path)
     storage.migrate()
     lifecycle = FastLifecycle(storage)
-    run(lifecycle.dispatch(Purchase.create, entity_id="one", idempotency_key="c"))
+    run(
+        dispatch_and_wait(
+            lifecycle, Purchase.create, entity_id="one", idempotency_key="c"
+        )
+    )
     first = run(
-        lifecycle.dispatch(Purchase.cancel, entity_id="one", idempotency_key="x")
+        dispatch_and_wait(
+            lifecycle, Purchase.cancel, entity_id="one", idempotency_key="x"
+        )
     )
     repeated = run(
-        lifecycle.dispatch(Purchase.cancel, entity_id="one", idempotency_key="x")
+        dispatch_and_wait(
+            lifecycle, Purchase.cancel, entity_id="one", idempotency_key="x"
+        )
     )
     assert first.version == repeated.version == 2
     assert repeated.duplicate

@@ -22,6 +22,7 @@ from fastlifecycle.application.models import (
 from fastlifecycle.domain.entity import Job
 from fastlifecycle.domain.errors import (
     ConcurrentFlowError,
+    FlowError,
     IdempotencyConflictError,
     SchemaNotReadyError,
     StorageError,
@@ -30,7 +31,7 @@ from fastlifecycle.domain.errors import (
 from fastlifecycle.domain.serialization import decode_json as _decode
 from fastlifecycle.domain.serialization import encode_json as _encode
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 10
 
 
 def _timestamp() -> str:
@@ -82,6 +83,7 @@ class FlowQueueRecord:
     started_at: str | None
     finished_at: str | None
     error: str | None
+    dag_process_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +127,8 @@ class SQLiteStorage:
         idempotency_key: str,
         inputs: dict[str, Any],
         owner: str,
+        flow_version: str | None = None,
+        expected_version: int | None = None,
     ) -> tuple[int, bool]:
         """Persist a command before its handler is invoked."""
         inputs_json = _encode(inputs)
@@ -132,12 +136,21 @@ class SQLiteStorage:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 row = connection.execute(
-                    "SELECT id, flow, inputs_json FROM fastlifecycle_flow_queue "
+                    "SELECT id, flow, inputs_json, flow_version, expected_version "
+                    "FROM fastlifecycle_flow_queue "
                     "WHERE entity_type = ? AND entity_id = ? AND idempotency_key = ?",
                     (entity_type, entity_id, idempotency_key),
                 ).fetchone()
                 if row is not None:
-                    if row["flow"] != flow or row["inputs_json"] != inputs_json:
+                    same_input = (row["flow"], row["inputs_json"]) == (
+                        flow,
+                        inputs_json,
+                    )
+                    same_version = row["flow_version"] is None or (
+                        row["flow_version"],
+                        row["expected_version"],
+                    ) == (flow_version, expected_version)
+                    if not same_input or not same_version:
                         raise IdempotencyConflictError(
                             f"Idempotency key {idempotency_key!r} for "
                             f"{entity_type} {entity_id!r} was already used "
@@ -150,32 +163,47 @@ class SQLiteStorage:
                     )
                     connection.execute("COMMIT")
                     return int(row["id"]), False
+                committed = self._existing_command(
+                    connection,
+                    entity_type=entity_type,
+                    entity_id=entity_id,
+                    idempotency_key=idempotency_key,
+                    trigger=flow,
+                    inputs_json=inputs_json,
+                )
+                now = _timestamp()
+                status = "completed" if committed is not None else "pending"
                 cursor = connection.execute(
                     "INSERT INTO fastlifecycle_flow_queue "
                     "(entity_type, entity_id, flow, idempotency_key, inputs_json, "
-                    "status, owner, process_id, hostname, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)",
+                    "status, owner, process_id, hostname, created_at, flow_version, "
+                    "expected_version, finished_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         entity_type,
                         entity_id,
                         flow,
                         idempotency_key,
                         inputs_json,
+                        status,
                         owner,
                         os.getpid(),
                         socket.gethostname(),
-                        _timestamp(),
+                        now,
+                        flow_version,
+                        expected_version,
+                        now if committed is not None else None,
                     ),
                 )
                 assert cursor.lastrowid is not None
                 command_id = cursor.lastrowid
                 connection.execute(
                     "INSERT INTO fastlifecycle_flow_invocations "
-                    "(command_id, created_at, duplicate) VALUES (?, ?, 0)",
-                    (command_id, _timestamp()),
+                    "(command_id, created_at, duplicate) VALUES (?, ?, ?)",
+                    (command_id, now, int(committed is not None)),
                 )
                 connection.execute("COMMIT")
-                return command_id, True
+                return command_id, committed is None
             except BaseException:
                 connection.execute("ROLLBACK")
                 raise
@@ -187,6 +215,7 @@ class SQLiteStorage:
                 "UPDATE fastlifecycle_flow_queue AS q "
                 "SET status = 'running', started_at = ? "
                 "WHERE q.id = ? AND q.owner = ? AND q.status = 'pending' "
+                "AND q.flow_version IS NULL "
                 "AND NOT EXISTS (SELECT 1 FROM fastlifecycle_flow_queue AS p "
                 "WHERE p.entity_type = q.entity_type AND p.entity_id = q.entity_id "
                 "AND p.id < q.id AND p.status IN ('pending', 'running', 'uncertain'))",
@@ -212,8 +241,9 @@ class SQLiteStorage:
         self.check_compatible()
         with self._connect() as connection:
             rows = connection.execute(
-                "SELECT * FROM fastlifecycle_flow_queue "
-                "WHERE entity_type = ? AND entity_id = ? ORDER BY id",
+                "SELECT q.*, l.dag_id FROM fastlifecycle_flow_queue q "
+                "LEFT JOIN fastlifecycle_flow_dags l ON l.command_id=q.id "
+                "WHERE q.entity_type = ? AND q.entity_id = ? ORDER BY q.id",
                 (entity_type, entity_id),
             ).fetchall()
         return [
@@ -230,6 +260,7 @@ class SQLiteStorage:
                 started_at=row["started_at"],
                 finished_at=row["finished_at"],
                 error=row["error"],
+                dag_process_id=row["dag_id"],
             )
             for row in rows
         ]
@@ -241,6 +272,7 @@ class SQLiteStorage:
         owner: str,
         status: str,
         error: str | None = None,
+        strict: bool = True,
     ) -> None:
         """Record an owned command's terminal or uncertain state."""
         with self._connect() as connection:
@@ -250,7 +282,7 @@ class SQLiteStorage:
                 "AND status IN ('pending', 'running')",
                 (status, _timestamp(), error, command_id, owner),
             ).rowcount
-            if updated != 1:
+            if updated != 1 and strict:
                 raise RuntimeError(f"Flow command {command_id} is no longer owned.")
 
     def resolve_interrupted_flow(
@@ -278,6 +310,14 @@ class SQLiteStorage:
                     "uncertain",
                 ):
                     raise ValueError(f"Flow command {command_id} is not interrupted.")
+                if (
+                    connection.execute(
+                        "SELECT 1 FROM fastlifecycle_flow_dags WHERE command_id=?",
+                        (command_id,),
+                    ).fetchone()
+                    is not None
+                ):
+                    raise ValueError("Resolve the linked DAG jobs through the process.")
                 committed = connection.execute(
                     "SELECT 1 FROM fastlifecycle_commands WHERE entity_type = ? "
                     "AND entity_id = ? AND idempotency_key = ?",
@@ -405,6 +445,17 @@ class SQLiteStorage:
                 if version < 8:
                     self._apply_v8(connection)
                     version = 8
+                if version < 9:
+                    from .flow_dag_sqlite import migrate_flow_dag_schema
+
+                    migrate_flow_dag_schema(connection)
+                    version = 9
+                if version < 10:
+                    connection.execute(
+                        "ALTER TABLE fastlifecycle_flow_queue "
+                        "RENAME COLUMN dag_version TO flow_version"
+                    )
+                    version = 10
                 connection.execute("DELETE FROM fastlifecycle_schema_version")
                 connection.execute(
                     "INSERT INTO fastlifecycle_schema_version(version) VALUES (?)",
@@ -923,6 +974,9 @@ class SQLiteStorage:
         result: Any,
         idempotency_key: str | None,
         jobs: tuple[Job, ...],
+        dag_command_id: int | None = None,
+        flow_command_id: int | None = None,
+        flow_owner: str | None = None,
     ) -> StoredCommand:
         """Atomically store state, audit history, and a successful flow record."""
         inputs_json = _encode(inputs)
@@ -955,6 +1009,48 @@ class SQLiteStorage:
                 if duplicate is not None:
                     connection.execute("COMMIT")
                     return duplicate
+                if flow_command_id is not None:
+                    claimed = connection.execute(
+                        "SELECT 1 FROM fastlifecycle_flow_queue q "
+                        "WHERE q.id=? AND q.status='running' AND q.owner=? "
+                        "AND q.entity_type=? AND q.entity_id=? AND q.flow=? "
+                        "AND q.idempotency_key=? AND NOT EXISTS ("
+                        "SELECT 1 FROM fastlifecycle_flow_dags l "
+                        "WHERE l.command_id=q.id)",
+                        (
+                            flow_command_id,
+                            flow_owner,
+                            entity_type,
+                            entity_id,
+                            trigger,
+                            idempotency_key,
+                        ),
+                    ).fetchone()
+                    if claimed is None:
+                        raise FlowError(
+                            f"Flow command {flow_command_id} is no longer owned."
+                        )
+                if dag_command_id is not None:
+                    ready = connection.execute(
+                        "SELECT 1 FROM fastlifecycle_flow_dags l "
+                        "JOIN fastlifecycle_flow_queue q ON q.id=l.command_id "
+                        "JOIN fastlifecycle_processes p ON p.id=l.dag_id "
+                        "WHERE q.id=? AND q.status='running' AND p.status='succeeded' "
+                        "AND q.entity_type=? AND q.entity_id=? AND q.flow=? "
+                        "AND q.idempotency_key=? AND l.base_version=?",
+                        (
+                            dag_command_id,
+                            entity_type,
+                            entity_id,
+                            trigger,
+                            idempotency_key,
+                            expected_version,
+                        ),
+                    ).fetchone()
+                    if ready is None:
+                        raise FlowError(
+                            f"DAG flow command {dag_command_id} is no longer ready."
+                        )
                 row = connection.execute(
                     "SELECT version FROM fastlifecycle_entities "
                     "WHERE entity_type = ? AND entity_id = ?",
@@ -1060,6 +1156,15 @@ class SQLiteStorage:
                             version,
                             now,
                         ),
+                    )
+                command_id = (
+                    flow_command_id if dag_command_id is None else dag_command_id
+                )
+                if command_id is not None:
+                    connection.execute(
+                        "UPDATE fastlifecycle_flow_queue "
+                        "SET status='completed',finished_at=? WHERE id=?",
+                        (now, command_id),
                     )
                 connection.execute("COMMIT")
                 return StoredCommand(

@@ -5,6 +5,7 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+from flow_support import dispatch_and_wait
 
 from fastlifecycle import Entity, FastLifecycle, State, flow, stay
 from fastlifecycle.application.models import ClaimedJob
@@ -33,8 +34,11 @@ def setup_job(path: Path) -> SQLiteStorage:
     storage = SQLiteStorage(path)
     storage.migrate()
     asyncio.run(
-        FastLifecycle(storage).dispatch(
-            Order.receive, entity_id="one", idempotency_key="test-test_job_attempts-35"
+        dispatch_and_wait(
+            FastLifecycle(storage),
+            Order.receive,
+            entity_id="one",
+            idempotency_key="test-test_job_attempts-35",
         )
     )
     return storage
@@ -107,6 +111,8 @@ def test_claim_before_start_and_expired_start_do_not_create_attempt(
 def test_migrate_v4_preserves_legacy_running_count_and_lease(tmp_path: Path) -> None:
     storage = setup_job(tmp_path / "jobs.db")
     with sqlite3.connect(storage.path) as connection:
+        connection.execute("DROP TABLE fastlifecycle_flow_dags")
+        connection.execute("DROP TABLE fastlifecycle_process_resolutions")
         connection.execute("DROP TABLE fastlifecycle_flow_invocations")
         connection.execute("DROP TABLE fastlifecycle_flow_resolutions")
         connection.execute("DROP TABLE fastlifecycle_flow_queue")

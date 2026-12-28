@@ -84,6 +84,57 @@ def test_process_composition_and_duplicate_command(tmp_path: Path) -> None:
     asyncio.run(check())
 
 
+def test_process_job_inspection(tmp_path: Path) -> None:
+    async def check() -> None:
+        scheduler = setup(tmp_path / "jobs.db")
+        execution = await scheduler.schedule(
+            sequence(parallel(increment, double), total), input=4
+        )
+        jobs = await execution.jobs()
+        assert [item.status for item in jobs] == ["pending"] * 3
+        assert [item.dependencies for item in jobs] == [(), (), (0, 1)]
+        assert all(not item.attempts for item in jobs)
+        worker = Worker(scheduler)
+        assert await worker.run_one()
+        assert await worker.run_one()
+        assert await worker.run_one()
+        jobs = await scheduler.get_execution(execution.id).jobs()
+        assert [item.result for item in jobs] == [5, 8, 13]
+        assert [item.attempts[0].status for item in jobs] == ["succeeded"] * 3
+        assert all(item.attempts[0].finished_at is not None for item in jobs)
+        with pytest.raises(KeyError):
+            await scheduler.get_execution("missing").jobs()
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("action", ["retry", "result"])
+def test_manual_recovery_of_uncertain_job(tmp_path: Path, action: str) -> None:
+    async def check() -> None:
+        scheduler = setup(tmp_path / "jobs.db")
+        execution = await scheduler.schedule(
+            increment, input=4, recovery_policy="manual"
+        )
+        claim = scheduler._storage.claim({("increment", "1")}, 0.02)
+        assert claim is not None
+        await asyncio.sleep(0.03)
+        assert scheduler._storage.claim({("increment", "1")}, 1) is None
+        assert (await execution.status())[0] == "uncertain"
+        assert (await execution.jobs())[0].status == "uncertain"
+        await execution.resolve_uncertain(
+            claim.id, actor="operator", reason="reconciled", action=action, result=5
+        )
+        if action == "retry":
+            assert await Worker(scheduler).run_one()
+        assert await execution.wait() == 5
+        with sqlite3.connect(tmp_path / "jobs.db") as db:
+            assert db.execute(
+                "SELECT actor, reason, action FROM fastlifecycle_process_resolutions"
+            ).fetchall() == [("operator", "reconciled", action)]
+
+    asyncio.run(check())
+
+
 def test_failure_and_serialization_failure(tmp_path: Path) -> None:
     async def check() -> None:
         scheduler = setup(tmp_path / "jobs.db")

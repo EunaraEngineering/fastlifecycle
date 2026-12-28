@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from flow_support import dispatch_and_wait, serving
 
 from fastlifecycle import (
     Entity,
@@ -51,24 +52,29 @@ def test_uncertain_flow_blocks_until_audited_resolution(tmp_path: Path) -> None:
     entity_type = f"{QueueEntity.__module__}.{QueueEntity.__qualname__}"
 
     async def scenario() -> None:
-        await lifecycle.dispatch(
-            QueueEntity.create, entity_id="one", idempotency_key="create"
+        await dispatch_and_wait(
+            lifecycle, QueueEntity.create, entity_id="one", idempotency_key="create"
         )
-        with pytest.raises(RuntimeError, match="external result unknown"):
-            await lifecycle.dispatch(
-                QueueEntity.run, entity_id="one", idempotency_key="bad", name="fail"
+        with pytest.raises(FlowError, match="external result unknown"):
+            await dispatch_and_wait(
+                lifecycle,
+                QueueEntity.run,
+                entity_id="one",
+                idempotency_key="bad",
+                name="fail",
             )
         with pytest.raises(FlowError, match="uncertain"):
-            await lifecycle.dispatch(
-                QueueEntity.run, entity_id="one", idempotency_key="bad", name="fail"
+            await dispatch_and_wait(
+                lifecycle,
+                QueueEntity.run,
+                entity_id="one",
+                idempotency_key="bad",
+                name="fail",
             )
-        waiting = asyncio.create_task(
-            lifecycle.dispatch(
-                QueueEntity.run, entity_id="one", idempotency_key="next", name="next"
-            )
+        waiting = await lifecycle.dispatch(
+            QueueEntity.run, entity_id="one", idempotency_key="next", name="next"
         )
-        await asyncio.sleep(0.1)
-        assert not waiting.done()
+        assert (await waiting.status())[0] == "pending"
         commands = storage.flows_for_entity(entity_type=entity_type, entity_id="one")
         assert [record.status for record in commands] == [
             "completed",
@@ -79,7 +85,8 @@ def test_uncertain_flow_blocks_until_audited_resolution(tmp_path: Path) -> None:
         storage.resolve_interrupted_flow(
             command_id=commands[1].id, actor="oncall", reason="reconciled"
         )
-        assert (await asyncio.wait_for(waiting, 1)).outcome == "next"
+        async with serving(lifecycle):
+            assert (await asyncio.wait_for(waiting.wait(), 2)).outcome == "next"
         assert [
             record.status
             for record in storage.flows_for_entity(
@@ -118,17 +125,14 @@ def test_different_entities_can_run_together(tmp_path: Path) -> None:
                 await both_started.wait()
                 return stay(outcome="created")
 
-        results = await asyncio.wait_for(
-            asyncio.gather(
-                lifecycle.dispatch(
-                    ParallelEntity.create, entity_id="a", idempotency_key="a"
-                ),
-                lifecycle.dispatch(
-                    ParallelEntity.create, entity_id="b", idempotency_key="b"
-                ),
-            ),
-            timeout=1,
-        )
+        async with serving(lifecycle):
+            a = await lifecycle.dispatch(
+                ParallelEntity.create, entity_id="a", idempotency_key="a"
+            )
+            b = await lifecycle.dispatch(
+                ParallelEntity.create, entity_id="b", idempotency_key="b"
+            )
+            results = await asyncio.wait_for(asyncio.gather(a.wait(), b.wait()), 2)
         assert len(results) == 2
 
     asyncio.run(scenario())
@@ -152,8 +156,13 @@ class CrashEntity(Entity):
         pathlib.Path(sys.argv[2]).write_text("started")
         await asyncio.Event().wait()
         return stay(outcome="created")
-asyncio.run(FastLifecycle(SQLiteStorage(sys.argv[1])).dispatch(
-    CrashEntity.create, entity_id="one", idempotency_key="first"))
+async def main():
+    lifecycle = FastLifecycle(SQLiteStorage(sys.argv[1]))
+    await lifecycle.dispatch(
+        CrashEntity.create, entity_id="one", idempotency_key="first"
+    )
+    await lifecycle.serve()
+asyncio.run(main())
 """
     process = subprocess.Popen([sys.executable, "-c", script, str(path), str(marker)])
     try:
@@ -212,15 +221,21 @@ class SerialEntity(Entity):
         return stay(outcome=name)
 async def main():
     lifecycle = FastLifecycle(SQLiteStorage(sys.argv[1]))
-    if sys.argv[3] == "create":
-        await lifecycle.dispatch(
-            SerialEntity.create, entity_id="one", idempotency_key="create"
-        )
-    else:
-        await lifecycle.dispatch(
-            SerialEntity.work, entity_id="one", idempotency_key=sys.argv[3],
-            name=sys.argv[3],
-        )
+    service = asyncio.create_task(lifecycle.serve())
+    try:
+        if sys.argv[3] == "create":
+            command = await lifecycle.dispatch(
+                SerialEntity.create, entity_id="one", idempotency_key="create"
+            )
+        else:
+            command = await lifecycle.dispatch(
+                SerialEntity.work, entity_id="one", idempotency_key=sys.argv[3],
+                name=sys.argv[3],
+            )
+        await command.wait()
+    finally:
+        await lifecycle.aclose()
+        await service
 asyncio.run(main())
 """
     subprocess.run(
@@ -307,8 +322,11 @@ def test_duplicate_of_manually_failed_command_reports_status(tmp_path: Path) -> 
     )
     with pytest.raises(FlowError, match="failed: no details"):
         asyncio.run(
-            FastLifecycle(storage).dispatch(
-                QueueEntity.create, entity_id="one", idempotency_key="key"
+            dispatch_and_wait(
+                FastLifecycle(storage),
+                QueueEntity.create,
+                entity_id="one",
+                idempotency_key="key",
             )
         )
 
@@ -319,11 +337,15 @@ def test_rejects_invalid_dispatch_and_missing_committed_result(tmp_path: Path) -
     lifecycle = FastLifecycle(storage)
     with pytest.raises(FlowInputError, match="Pass a flow"):
         asyncio.run(
-            lifecycle.dispatch(cast(Any, None), entity_id="one", idempotency_key="key")
+            dispatch_and_wait(
+                lifecycle, cast(Any, None), entity_id="one", idempotency_key="key"
+            )
         )
     with pytest.raises(FlowInputError, match="entity_id"):
         asyncio.run(
-            lifecycle.dispatch(QueueEntity.create, entity_id="", idempotency_key="key")
+            dispatch_and_wait(
+                lifecycle, QueueEntity.create, entity_id="", idempotency_key="key"
+            )
         )
     entity_type = f"{QueueEntity.__module__}.{QueueEntity.__qualname__}"
     command_id, _ = storage.enqueue_flow(
@@ -337,51 +359,26 @@ def test_rejects_invalid_dispatch_and_missing_committed_result(tmp_path: Path) -
     storage.settle_flow(command_id=command_id, owner="original", status="completed")
     with pytest.raises(FlowError, match="has no result"):
         asyncio.run(
-            lifecycle.dispatch(
-                QueueEntity.create, entity_id="one", idempotency_key="key"
+            dispatch_and_wait(
+                lifecycle, QueueEntity.create, entity_id="one", idempotency_key="key"
             )
         )
 
 
-def test_pending_cancellation_does_not_block_following_work(tmp_path: Path) -> None:
+def test_cancelled_wait_leaves_flow_command_pending(tmp_path: Path) -> None:
     storage = SQLiteStorage(tmp_path / "queue.db")
     storage.migrate()
     lifecycle = FastLifecycle(storage)
-    entity_type = f"{QueueEntity.__module__}.{QueueEntity.__qualname__}"
 
     async def scenario() -> None:
-        await lifecycle.dispatch(
+        command = await lifecycle.dispatch(
             QueueEntity.create, entity_id="one", idempotency_key="create"
         )
-        with pytest.raises(RuntimeError):
-            await lifecycle.dispatch(
-                QueueEntity.run, entity_id="one", idempotency_key="bad", name="fail"
-            )
-        waiting = asyncio.create_task(
-            lifecycle.dispatch(
-                QueueEntity.run,
-                entity_id="one",
-                idempotency_key="cancel",
-                name="cancel",
-            )
-        )
-        await asyncio.sleep(0.1)
-        waiting.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await waiting
-        commands = storage.flows_for_entity(entity_type=entity_type, entity_id="one")
-        assert [command.status for command in commands] == [
-            "completed",
-            "uncertain",
-            "failed",
-        ]
-        storage.resolve_interrupted_flow(
-            command_id=commands[1].id, actor="oncall", reason="checked"
-        )
-        result = await lifecycle.dispatch(
-            QueueEntity.run, entity_id="one", idempotency_key="next", name="next"
-        )
-        assert result.outcome == "next"
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(command.wait(), 0.05)
+        assert await command.status() == ("pending", None)
+        async with serving(lifecycle):
+            assert (await asyncio.wait_for(command.wait(), 2)).outcome == "created"
 
     asyncio.run(scenario())
 
@@ -391,8 +388,8 @@ def test_resolve_running_after_commit_returns_committed_result(tmp_path: Path) -
     storage.migrate()
     lifecycle = FastLifecycle(storage)
     asyncio.run(
-        lifecycle.dispatch(
-            QueueEntity.create, entity_id="one", idempotency_key="create"
+        dispatch_and_wait(
+            lifecycle, QueueEntity.create, entity_id="one", idempotency_key="create"
         )
     )
     entity_type = f"{QueueEntity.__module__}.{QueueEntity.__qualname__}"
@@ -407,8 +404,8 @@ def test_resolve_running_after_commit_returns_committed_result(tmp_path: Path) -
     )
     assert storage.flow_status(command.id)[0] == "completed"
     duplicate = asyncio.run(
-        lifecycle.dispatch(
-            QueueEntity.create, entity_id="one", idempotency_key="create"
+        dispatch_and_wait(
+            lifecycle, QueueEntity.create, entity_id="one", idempotency_key="create"
         )
     )
     assert duplicate.duplicate
@@ -419,13 +416,17 @@ def test_legacy_committed_command_returns_original_result(tmp_path: Path) -> Non
     storage.migrate()
     lifecycle = FastLifecycle(storage)
     first = asyncio.run(
-        lifecycle.dispatch(QueueEntity.create, entity_id="one", idempotency_key="key")
+        dispatch_and_wait(
+            lifecycle, QueueEntity.create, entity_id="one", idempotency_key="key"
+        )
     )
     with sqlite3.connect(storage.path) as connection:
         connection.execute("DELETE FROM fastlifecycle_flow_invocations")
         connection.execute("DELETE FROM fastlifecycle_flow_queue")
     result = asyncio.run(
-        lifecycle.dispatch(QueueEntity.create, entity_id="one", idempotency_key="key")
+        dispatch_and_wait(
+            lifecycle, QueueEntity.create, entity_id="one", idempotency_key="key"
+        )
     )
     assert result.duplicate and result.version == first.version
 
@@ -443,3 +444,21 @@ def test_cli_migration_creates_flow_queue(
         assert connection.execute(
             "SELECT name FROM sqlite_master WHERE name = 'fastlifecycle_flow_queue'"
         ).fetchone() == ("fastlifecycle_flow_queue",)
+
+
+def test_close_before_service_task_runs_prevents_claiming(tmp_path: Path) -> None:
+    async def check() -> None:
+        storage = SQLiteStorage(tmp_path / "queue.db")
+        storage.migrate()
+        lifecycle = FastLifecycle(storage)
+        command = await lifecycle.dispatch(
+            QueueEntity.create, entity_id="one", idempotency_key="create"
+        )
+        service = asyncio.create_task(lifecycle.serve())
+        await lifecycle.aclose()
+        await asyncio.wait_for(service, 2)
+        assert await command.status() == ("pending", None)
+        async with serving(FastLifecycle(storage)):
+            assert (await asyncio.wait_for(command.wait(), 2)).outcome == "created"
+
+    asyncio.run(check())

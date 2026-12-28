@@ -3,6 +3,7 @@
 from typing import TYPE_CHECKING, Any
 
 from .application import DispatchResult, FastLifecycle, HistoryRecord
+from .application.flow_dag import FlowCoordinator, FlowExecution
 from .configuration import lifecycle_from_environment, redact
 from .domain import (
     ConcurrentFlowError,
@@ -30,11 +31,15 @@ from .domain import (
     transition_to,
 )
 from .execution import LocalExecution
+from .execution.flow_plan import FlowPlan
 from .execution.process import parallel, sequence
 from .execution.scheduler import (
     LeaseLostError,
+    ProcessAttempt,
     ProcessExecution,
     ProcessFailedError,
+    ProcessJob,
+    ProcessResolution,
     Scheduler,
     Worker,
 )
@@ -64,9 +69,12 @@ __all__ = (
     "FastLifecycle",
     "FastLifecycleError",
     "Flow",
+    "FlowCoordinator",
     "FlowDecision",
     "FlowError",
+    "FlowExecution",
     "FlowInputError",
+    "FlowPlan",
     "HistoryRecord",
     "IdempotencyConflictError",
     "InvalidFlowDecisionError",
@@ -74,8 +82,11 @@ __all__ = (
     "InvariantError",
     "LeaseLostError",
     "LocalExecution",
+    "ProcessAttempt",
     "ProcessExecution",
     "ProcessFailedError",
+    "ProcessJob",
+    "ProcessResolution",
     "SQLiteSettings",
     "SQLiteStorage",
     "Scheduler",

@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, get_type_hints
 
-from fastlifecycle.domain.entity import JobDefinition
-from fastlifecycle.execution.planning import compile_plan
+from fastlifecycle.domain.entity import JobDefinition, _matches_type
+from fastlifecycle.domain.serialization import decode_json, encode_json
+from fastlifecycle.execution.flow_plan import pack_decision
+from fastlifecycle.execution.planning import Plan, compile_plan
 from fastlifecycle.execution.process import Executable
 
 if TYPE_CHECKING:
@@ -27,15 +30,81 @@ class ProcessFailedError(RuntimeError):
 
 
 @dataclass(frozen=True, slots=True)
+class ProcessAttempt:
+    """One recorded attempt of a process job."""
+
+    number: int
+    status: str
+    started_at: float
+    finished_at: float | None
+    error: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessResolution:
+    """An audited operator decision for an interrupted job."""
+
+    actor: str
+    reason: str
+    action: str
+    result: Any
+    created_at: float
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessJob:
+    """A process job, its dependencies, result, and attempt history."""
+
+    id: int
+    ordinal: int
+    name: str
+    version: str
+    status: str
+    dependencies: tuple[int, ...]
+    result: Any
+    error: str | None
+    attempts: tuple[ProcessAttempt, ...]
+    resolutions: tuple[ProcessResolution, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class ProcessExecution:
     """A handle for observing a persisted process."""
 
     id: str
     _storage: SQLiteProcessStorage
+    _validate_output: Callable[[str, str, object, bool], object] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     async def status(self) -> tuple[str, Any, str | None]:
         """Return status, result and error from storage."""
         return await asyncio.to_thread(self._storage.get, self.id)
+
+    async def jobs(self) -> list[ProcessJob]:
+        """Inspect the persisted graph and recorded job attempts."""
+        return await asyncio.to_thread(self._storage.jobs, self.id)
+
+    async def resolve_uncertain(
+        self,
+        job_id: int,
+        *,
+        actor: str,
+        reason: str,
+        action: str,
+        result: object = None,
+    ) -> None:
+        """Record an operator's resolution after reconciling external effects."""
+        await asyncio.to_thread(
+            self._storage.resolve_uncertain,
+            self.id,
+            job_id,
+            actor=actor,
+            reason=reason,
+            action=action,
+            result=result,
+            validate_output=self._validate_output,
+        )
 
     async def wait(self, *, poll_interval: float = 0.1) -> Any:
         """Wait for a terminal result while a worker executes separately."""
@@ -53,6 +122,8 @@ class ProcessExecution:
 class Scheduler:
     """Register executable jobs and schedule independent processes in SQLite."""
 
+    _linked_only = False
+
     def __init__(self, storage: SQLiteStorage) -> None:
         from fastlifecycle.persistence.process_sqlite import SQLiteProcessStorage
 
@@ -66,12 +137,16 @@ class Scheduler:
             key = (job.name, job.definition_version)
             if key in pending:
                 raise ValueError(f"Duplicate job registration: {key!r}")
-            try:
-                inspect.signature(job._function).bind(object())
-            except TypeError as error:
-                raise TypeError(f"Job {job.name!r} must accept one input") from error
+            self._check_signature(job)
             pending[key] = job
         self._jobs = pending
+
+    @staticmethod
+    def _check_signature(job: JobDefinition[..., Any]) -> None:
+        try:
+            job._signature.bind(object())
+        except TypeError as error:
+            raise TypeError(f"Job {job.name!r} must accept one input") from error
 
     async def schedule(
         self,
@@ -79,25 +154,63 @@ class Scheduler:
         *,
         input: object,
         idempotency_key: str | None = None,
+        recovery_policy: str = "retry",
     ) -> ProcessExecution:
         """Persist a process atomically; every job must be registered locally."""
         if idempotency_key == "":
             raise ValueError("idempotency_key must not be empty")
+        if recovery_policy not in {"retry", "manual"}:
+            raise ValueError("recovery_policy must be 'retry' or 'manual'")
+        plan = self._prepare(executable, input)
+        process_id = await asyncio.to_thread(
+            self._storage.schedule, plan, input, idempotency_key, recovery_policy
+        )
+        return self.get_execution(process_id)
+
+    def _available_jobs(self) -> dict[tuple[str, str], JobDefinition[..., Any]]:
+        return self._jobs
+
+    def _prepare(self, executable: Executable, value: object) -> Plan:
         plan = compile_plan(executable)
+        definitions = self._available_jobs()
         for job in plan.jobs:
             key = (job.name, job.version)
-            if key not in self._jobs:
+            if key not in definitions:
                 raise ValueError(f"Unregistered job {key!r}")
+            self._check_signature(definitions[key])
             if not job.dependencies:
-                self._jobs[key].enqueue(input)
-        process_id = await asyncio.to_thread(
-            self._storage.schedule, plan, input, idempotency_key
-        )
-        return ProcessExecution(process_id, self._storage)
+                definitions[key].enqueue(value)
+        return plan
 
     def get_execution(self, process_id: str) -> ProcessExecution:
         """Construct a handle for a previously scheduled execution."""
-        return ProcessExecution(process_id, self._storage)
+        return ProcessExecution(process_id, self._storage, self._validate_output)
+
+    def _validate_output(
+        self, name: str, version: str, result: object, final: bool
+    ) -> object:
+        definition = self._available_jobs().get((name, version))
+        if definition is None:
+            raise ValueError(
+                f"Register job {(name, version)!r} to validate its output."
+            )
+        return _validate_result(definition, result, final)
+
+
+def _validate_result(
+    definition: JobDefinition[..., Any], result: object, final: bool
+) -> object:
+    hint = get_type_hints(definition._function).get("return", Any)
+    if not _matches_type(result, hint):
+        raise TypeError(f"Invalid output from job {definition.name!r}.")
+    if final:
+        return pack_decision(result)
+    restored = decode_json(encode_json(result))
+    if not _matches_type(restored, hint):
+        raise TypeError(
+            f"Output from {definition.name!r} changed type after JSON encoding."
+        )
+    return restored
 
 
 _HANDLERS = ThreadPoolExecutor(thread_name_prefix="fastlifecycle-job")
@@ -133,8 +246,7 @@ class Worker:
             if not valid:
                 raise LeaseLostError(f"Job {claim.id} lost its lease")
 
-    async def _invoke(self, claim: Claim) -> Any:
-        definition = self.scheduler._jobs[(claim.name, claim.version)]
+    async def _invoke(self, claim: Claim, definition: JobDefinition[..., Any]) -> Any:
         payload = definition.enqueue(claim.input).payload
         handler = definition._function
         if inspect.iscoroutinefunction(handler):
@@ -150,13 +262,18 @@ class Worker:
 
     async def run_one(self) -> bool:
         """Execute one available job; return false when no job is ready."""
+        jobs = self.scheduler._available_jobs()
         claim = await asyncio.to_thread(
-            self.scheduler._storage.claim, set(self.scheduler._jobs), self.lease_seconds
+            self.scheduler._storage.claim,
+            set(jobs),
+            self.lease_seconds,
+            linked_only=self.scheduler._linked_only,
         )
         if claim is None:
             return False
         heartbeat = asyncio.create_task(self._heartbeat(claim))
-        invocation = asyncio.create_task(self._invoke(claim))
+        definition = jobs[(claim.name, claim.version)]
+        invocation = asyncio.create_task(self._invoke(claim, definition))
         try:
             done, _ = await asyncio.wait(
                 (heartbeat, invocation), return_when=asyncio.FIRST_COMPLETED
@@ -165,6 +282,8 @@ class Worker:
                 await heartbeat
             try:
                 result = await invocation
+                if claim.linked:
+                    result = _validate_result(definition, result, claim.final)
                 error = None
             except Exception as exc:
                 result = None
