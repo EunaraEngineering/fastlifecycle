@@ -117,7 +117,7 @@ class SQLiteFlowDagStorage:
         with self.storage._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             SQLiteProcessStorage._expire_manual_jobs(db, linked_only=True)
-            # Failed runs keep their queue position until every in-flight job settles.
+            # A failed run keeps its queue position until all remaining work settles.
             db.execute(
                 "UPDATE fastlifecycle_flow_queue AS q SET status='failed', "
                 "finished_at=?, error=(SELECT p.error FROM fastlifecycle_flow_dags l "
@@ -128,7 +128,8 @@ class SQLiteFlowDagStorage:
                 "JOIN fastlifecycle_processes p ON p.id=l.dag_id "
                 "WHERE p.status='failed' "
                 "AND NOT EXISTS (SELECT 1 FROM fastlifecycle_process_jobs j "
-                "WHERE j.process_id=p.id AND j.status IN ('running','uncertain')))",
+                "WHERE j.process_id=p.id "
+                "AND j.status IN ('pending','running','uncertain')))",
                 (_timestamp(),),
             )
             return db.execute(

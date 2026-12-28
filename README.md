@@ -381,14 +381,14 @@ asyncio.run(main())
   is outstanding. Set `@flow(version=...)` and `@job(version=...)` for
   incompatible changes. Flow declarations compute the plan and input without
   mutating the entity.
-- A failed job stops new claims for that DAG. The entity's queue stays blocked
-  until running siblings finish or their uncertain results are resolved.
-  A linked job with an expired lease requires manual resolution as described
-  above, with its job definition imported to validate a verified result.
-  For the terminal job, provide a `FlowDecision` as the verified result. A
-  failed DAG can accept verified results for uncertain siblings to finish
-  draining, and its entity change is discarded. Committed job results are
-  reused on recovery. If the coordinator stops during the declaration before
+- A failed job blocks its direct and indirect dependents. Jobs on independent
+  branches can still start and finish while the DAG is `draining`. The entity's
+  queue stays blocked until those branches settle, then the flow reports the
+  failure without committing an entity change. A linked job with an expired
+  lease requires manual resolution as described above. Import its job
+  definition to validate a verified result. For the terminal job, provide a
+  `FlowDecision` as the verified result. Committed job results are reused on
+  recovery. If the coordinator stops during the declaration before
   linking any process, use `resolve_interrupted_flow` only after confirming it
   stopped and reconciling its effects. SQLite cannot undo an external effect.
 

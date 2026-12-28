@@ -190,7 +190,7 @@ class SQLiteProcessStorage:
                     "FROM fastlifecycle_process_jobs j "
                     "JOIN fastlifecycle_processes p ON p.id=j.process_id "
                     "LEFT JOIN fastlifecycle_flow_dags l ON l.dag_id=p.id "
-                    "WHERE p.status IN ('pending','running') AND "
+                    "WHERE p.status IN ('pending','running','draining') AND "
                     "(NOT ? OR l.command_id IS NOT NULL) AND "
                     "(j.status='pending' OR (j.status='running' "
                     "AND p.recovery_policy='retry' AND j.lease_until<=?)) "
@@ -224,7 +224,8 @@ class SQLiteProcessStorage:
                     (row["id"], number),
                 )
                 db.execute(
-                    "UPDATE fastlifecycle_processes SET status='running' WHERE id=?",
+                    "UPDATE fastlifecycle_processes SET status='running' "
+                    "WHERE id=? AND status='pending'",
                     (row["process_id"],),
                 )
                 results = self._results(db, str(row["process_id"]))
@@ -327,37 +328,64 @@ class SQLiteProcessStorage:
                     (status, error, claim.id, claim.attempt),
                 )
                 if error is not None:
-                    db.execute(
-                        "UPDATE fastlifecycle_processes SET status='failed',error=? "
-                        "WHERE id=? AND status!='failed'",
-                        (error, claim.process_id),
-                    )
-                    db.execute(
-                        "UPDATE fastlifecycle_process_jobs SET status='blocked' "
-                        "WHERE process_id=? AND status='pending'",
-                        (claim.process_id,),
-                    )
-                else:
-                    self._complete_if_ready(db, claim.process_id)
+                    self._fail_job(db, claim, error)
+                self._complete_if_ready(db, claim.process_id)
                 db.execute("COMMIT")
                 return True
             except BaseException:
                 db.execute("ROLLBACK")
                 raise
 
+    @staticmethod
+    def _fail_job(db: sqlite3.Connection, claim: Claim, error: str) -> None:
+        if not claim.linked:
+            db.execute(
+                "UPDATE fastlifecycle_processes SET status='failed',error=? "
+                "WHERE id=? AND status!='failed'",
+                (error, claim.process_id),
+            )
+            db.execute(
+                "UPDATE fastlifecycle_process_jobs SET status='blocked' "
+                "WHERE process_id=? AND status='pending'",
+                (claim.process_id,),
+            )
+            return
+
+        db.execute(
+            "UPDATE fastlifecycle_processes "
+            "SET status='draining',error=COALESCE(error,?) "
+            "WHERE id=? AND status!='failed'",
+            (error, claim.process_id),
+        )
+        db.execute(
+            "WITH RECURSIVE dependents(id) AS ("
+            "SELECT job_id FROM fastlifecycle_process_dependencies "
+            "WHERE dependency_id=? UNION "
+            "SELECT d.job_id FROM fastlifecycle_process_dependencies d "
+            "JOIN dependents ON d.dependency_id=dependents.id) "
+            "UPDATE fastlifecycle_process_jobs SET status='blocked' "
+            "WHERE status='pending' AND id IN (SELECT id FROM dependents)",
+            (claim.id,),
+        )
+
     @classmethod
     def _complete_if_ready(cls, db: sqlite3.Connection, process_id: str) -> None:
-        remaining = db.execute(
-            "SELECT 1 FROM fastlifecycle_process_jobs WHERE process_id=? "
-            "AND status!='succeeded' LIMIT 1",
-            (process_id,),
-        ).fetchone()
-        if remaining is not None:
-            return
         process = db.execute(
-            "SELECT input_json,output_expr FROM fastlifecycle_processes WHERE id=?",
+            "SELECT status,input_json,output_expr FROM fastlifecycle_processes p "
+            "WHERE p.id=? AND p.status IN ('running','draining') AND NOT EXISTS ("
+            "SELECT 1 FROM fastlifecycle_process_jobs j WHERE j.process_id=p.id "
+            "AND (j.status IN ('pending','running','uncertain') "
+            "OR (p.status='running' AND j.status!='succeeded')))",
             (process_id,),
         ).fetchone()
+        if process is None:
+            return
+        if process["status"] == "draining":
+            db.execute(
+                "UPDATE fastlifecycle_processes SET status='failed' WHERE id=?",
+                (process_id,),
+            )
+            return
         output = evaluate(
             decode_json(process["output_expr"]),
             decode_json(process["input_json"]),
@@ -365,7 +393,7 @@ class SQLiteProcessStorage:
         )
         db.execute(
             "UPDATE fastlifecycle_processes SET status='succeeded', result_json=? "
-            "WHERE id=? AND status!='failed'",
+            "WHERE id=?",
             (encode_json(output), process_id),
         )
 
