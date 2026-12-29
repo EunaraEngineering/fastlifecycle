@@ -8,20 +8,11 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field
-from types import UnionType
-from typing import (
-    TYPE_CHECKING,
-    Any,
-    Literal,
-    Union,
-    get_args,
-    get_origin,
-    get_type_hints,
-    is_typeddict,
-)
+from typing import TYPE_CHECKING, Any, get_type_hints
 
 from fastlifecycle.domain.entity import JobDefinition, _matches_type
 from fastlifecycle.domain.serialization import decode_json, encode_json
+from fastlifecycle.execution.contracts import types_disjoint
 from fastlifecycle.execution.flow_plan import pack_decision
 from fastlifecycle.execution.planning import Plan, compile_plan
 from fastlifecycle.execution.process import Executable
@@ -180,22 +171,26 @@ class Scheduler:
     def _available_jobs(self) -> dict[tuple[str, str], JobDefinition[..., Any]]:
         return self._jobs
 
-    def _prepare(self, executable: Executable, value: object) -> Plan:
-        plan = compile_plan(executable)
+    def _plan_jobs(self, plan: Plan) -> tuple[JobDefinition[..., Any], ...]:
         definitions = self._available_jobs()
+        jobs: list[JobDefinition[..., Any]] = []
         for job in plan.jobs:
             key = (job.name, job.version)
             definition = definitions.get(key)
             if definition is None:
                 raise ValueError(f"Unregistered job {key!r}")
             self._check_signature(definition)
+            jobs.append(definition)
+        return tuple(jobs)
+
+    def _prepare(self, executable: Executable, value: object) -> Plan:
+        plan = compile_plan(executable)
+        definitions = self._plan_jobs(plan)
+        for job, definition in zip(plan.jobs, definitions, strict=True):
             if not job.dependencies:
                 definition.enqueue(value)
             elif "job" in job.input_expression:
-                producer = plan.jobs[job.dependencies[0]]
-                _check_sequence_edge(
-                    definitions[producer.name, producer.version], definition
-                )
+                _check_sequence_edge(definitions[job.dependencies[0]], definition)
         return plan
 
     def get_execution(self, process_id: str) -> ProcessExecution:
@@ -213,29 +208,6 @@ class Scheduler:
         return _validate_result(definition, result, final)
 
 
-_JSON_TYPES: tuple[type[object], ...] = (type(None), bool, int, float, str, list, dict)
-
-
-def _known_json_types(annotation: object) -> set[type[object]] | None:
-    """Identify outer JSON types without guessing how other annotations persist."""
-    origin = get_origin(annotation)
-    if origin in (Union, UnionType):
-        types: set[type[object]] = set()
-        for option in get_args(annotation):
-            option_types = _known_json_types(option)
-            if option_types is None:
-                return None
-            types.update(option_types)
-        return types
-    if origin is Literal:
-        literal_types = {type(value) for value in get_args(annotation)}
-        return literal_types if literal_types.issubset(_JSON_TYPES) else None
-    if is_typeddict(annotation):
-        return {dict}
-    kind = origin or annotation
-    return next(({candidate} for candidate in _JSON_TYPES if kind is candidate), None)
-
-
 def _check_sequence_edge(
     producer: JobDefinition[..., Any], consumer: JobDefinition[..., Any]
 ) -> None:
@@ -246,16 +218,7 @@ def _check_sequence_edge(
     except NameError:
         # The worker validates values when an annotation cannot be resolved here.
         return
-    outputs = _known_json_types(output_hint)
-    inputs = _known_json_types(input_hint)
-    if outputs is None or inputs is None:
-        return
-    # A narrower type may still work, for example a bool result from an int job.
-    if not any(
-        issubclass(output, expected) or issubclass(expected, output)
-        for output in outputs
-        for expected in inputs
-    ):
+    if types_disjoint(output_hint, input_hint):
         raise TypeError(
             f"Incompatible sequence: job {producer.name!r} returns "
             f"{inspect.formatannotation(output_hint)}, but job {consumer.name!r} "

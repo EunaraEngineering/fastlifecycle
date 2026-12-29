@@ -6,7 +6,7 @@ import asyncio
 import uuid
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from fastlifecycle.domain.entity import Entity, Flow
 from fastlifecycle.domain.errors import (
@@ -15,8 +15,10 @@ from fastlifecycle.domain.errors import (
     InvalidFlowDecisionError,
 )
 from fastlifecycle.domain.serialization import decode_json, encode_json
+from fastlifecycle.execution.contracts import result_annotation, validate_declared_dag
 from fastlifecycle.execution.flow_plan import FlowPlan, unpack_decision
 from fastlifecycle.execution.local import LocalExecution
+from fastlifecycle.execution.planning import Plan, compile_plan
 
 from .models import DispatchResult
 from .service import FastLifecycle, _apply_decision, _dispatch_result, _entity_type_name
@@ -24,6 +26,7 @@ from .service import FastLifecycle, _apply_decision, _dispatch_result, _entity_t
 if TYPE_CHECKING:
     import sqlite3
 
+    from fastlifecycle.domain.entity import JobDefinition
     from fastlifecycle.execution.scheduler import ProcessExecution, Scheduler
     from fastlifecycle.persistence.flow_dag_sqlite import SQLiteFlowDagStorage
 
@@ -92,6 +95,12 @@ class FlowExecution:
             await asyncio.sleep(poll_interval)
 
 
+@dataclass(frozen=True, slots=True)
+class _DeclaredDag:
+    plan: Plan
+    roots: tuple[JobDefinition[..., Any], ...]
+
+
 class FlowCoordinator:
     """Run queued flow handlers and finalize completed DAGs on shared SQLite."""
 
@@ -107,6 +116,7 @@ class FlowCoordinator:
         )
         self._flows: dict[tuple[str, str, str], Flow] = {}
         self._dispatch_versions: dict[Flow, str] = {}
+        self._declared_dags: dict[Flow, _DeclaredDag] = {}
 
     @staticmethod
     def _key(flow: Flow, version: str) -> tuple[str, str, str]:
@@ -120,9 +130,39 @@ class FlowCoordinator:
         """Register a flow version and select it for new awaited dispatches."""
         for flow in flows:
             key = self._key(flow, version)
-            if self._flows.setdefault(key, flow) is not flow:
+            if self._flows.get(key, flow) is not flow:
                 raise FlowInputError(f"A different DAG flow is registered for {key!r}.")
+            if flow._dag is not None and flow not in self._declared_dags:
+                self._declared_dags[flow] = self._compile_declared_dag(flow)
+            self._flows[key] = flow
             self._dispatch_versions[flow] = version
+
+    def _prepare_declared_dags(self) -> None:
+        self._declared_dags = {
+            flow: self._compile_declared_dag(flow)
+            for flow in self._available_flows().values()
+            if flow._dag is not None
+        }
+
+    def _compile_declared_dag(self, flow: Flow) -> _DeclaredDag:
+        assert flow._dag is not None and flow.owner is not None
+        try:
+            plan = compile_plan(flow._dag)
+            definitions = self.scheduler._plan_jobs(plan)
+            initial = result_annotation(
+                flow._function, flow.input_hints.get("return", Any)
+            )
+            validate_declared_dag(plan, definitions, initial)
+        except (FlowError, NameError, TypeError, ValueError) as error:
+            raise FlowInputError(
+                f"Invalid DAG for flow {flow.owner.__qualname__}.{flow.name}: {error}"
+            ) from error
+        roots = tuple(
+            definition
+            for job, definition in zip(plan.jobs, definitions, strict=True)
+            if not job.dependencies
+        )
+        return _DeclaredDag(plan, roots)
 
     async def _enqueue(
         self,
@@ -168,6 +208,7 @@ class FlowCoordinator:
         assert entity_type is not None
         command_id = int(row["id"])
         started = False
+        declared = self._declared_dags.get(flow)
         try:
             inputs = decode_json(row["inputs_json"])
             snapshot = await asyncio.to_thread(
@@ -180,9 +221,9 @@ class FlowCoordinator:
             flow.validate_arguments(inputs)
             started = True
             method = flow._function.__get__(entity, entity_type)
-            decision = await self._execution.run(method, **inputs)
-            if not isinstance(decision, FlowPlan):
-                await self._commit(row, flow, entity, source, decision, version, owner)
+            result = await self._execution.run(method, **inputs)
+            if declared is None and not isinstance(result, FlowPlan):
+                await self._commit(row, flow, entity, source, result, version, owner)
                 return
         except BaseException as error:
             await asyncio.to_thread(
@@ -203,9 +244,18 @@ class FlowCoordinator:
                     "A DAG declaration cannot change entity fields. "
                     "Return field changes from the final job."
                 )
-            plan = self.scheduler._prepare(decision.executable, decision.input)
-            if "job" not in plan.output_expression:
-                raise InvalidFlowDecisionError("A flow DAG must end in a single job.")
+            if declared is None:
+                assert isinstance(result, FlowPlan)
+                plan = self.scheduler._prepare(result.executable, result.input)
+                if "job" not in plan.output_expression:
+                    raise InvalidFlowDecisionError(
+                        "A flow DAG must end in a single job."
+                    )
+                value = result.input
+            else:
+                plan, value = declared.plan, result
+                for job in declared.roots:
+                    job.enqueue(value)
         except (FlowError, TypeError, ValueError) as error:
             await asyncio.to_thread(
                 storage.settle_flow,
@@ -216,7 +266,7 @@ class FlowCoordinator:
             )
             return
         await asyncio.to_thread(
-            self._store.attach, command_id, owner, version, plan, decision.input
+            self._store.attach, command_id, owner, version, plan, value
         )
 
     async def _commit(
@@ -287,7 +337,12 @@ class FlowCoordinator:
                 await self._finalize(row, flow)
                 return True
         owner = uuid.uuid4().hex
-        row_or_none = await asyncio.to_thread(self._store.claim, set(flows), owner)
+        ready = {
+            key
+            for key, flow in flows.items()
+            if flow._dag is None or flow in self._declared_dags
+        }
+        row_or_none = await asyncio.to_thread(self._store.claim, ready, owner)
         if row_or_none is None:
             return False
         key = (

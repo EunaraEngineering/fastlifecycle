@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from threading import Lock
 from typing import (
+    TYPE_CHECKING,
     Any,
     ClassVar,
     Generic,
@@ -33,6 +34,9 @@ from .errors import (
     InvariantError,
 )
 from .serialization import decode_json, encode_json
+
+if TYPE_CHECKING:
+    from fastlifecycle.execution.process import Executable
 
 Invariant = Callable[..., bool | Awaitable[bool]]
 EntityType = TypeVar("EntityType", bound="Entity")
@@ -372,7 +376,7 @@ class Entity:
 
 
 class Flow:
-    """A public lifecycle contract whose handler resolves its outcome."""
+    """A lifecycle flow with an inline decision or a fixed job graph."""
 
     def __init__(
         self,
@@ -381,10 +385,12 @@ class Flow:
         from_states: Sequence[State] | None = None,
         is_creation: bool = False,
         version: str = "1",
+        dag: Executable | None = None,
     ) -> None:
         if is_creation and from_states:
             raise ValueError("A creation flow cannot specify from_states.")
         self._function = function
+        self._dag = dag
         self.name = function.__name__
         self.sources = tuple(from_states or ())
         self.is_creation = is_creation
@@ -461,6 +467,7 @@ def flow(
     from_states: Sequence[State] | None = None,
     is_creation: bool = False,
     version: str = "1",
+    dag: Executable | None = None,
 ) -> Callable[[Callable[..., object]], Flow]:
     """Declare a publicly dispatchable lifecycle flow."""
 
@@ -471,12 +478,17 @@ def flow(
     from_states: Sequence[State] | None = None,
     is_creation: bool = False,
     version: str = "1",
+    dag: Executable | None = None,
 ) -> Flow | Callable[[Callable[..., object]], Flow]:
-    """Declare a publicly dispatchable lifecycle flow."""
+    """Declare a flow handler or an input builder for a fixed DAG."""
 
     def decorate(decorated: Callable[..., object]) -> Flow:
         return Flow(
-            decorated, from_states=from_states, is_creation=is_creation, version=version
+            decorated,
+            from_states=from_states,
+            is_creation=is_creation,
+            version=version,
+            dag=dag,
         )
 
     return decorate if function is None else decorate(function)
