@@ -23,6 +23,7 @@ dependencies = []
 
 [project.optional-dependencies]
 local = []
+mypy = ["mypy>=1.18.2"]
 
 [project.scripts]
 fastlifecycle-migrate = "fastlifecycle.cli:main"

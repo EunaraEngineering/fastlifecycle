@@ -229,6 +229,11 @@ name = "fastlifecycle"
 version = "0.1.0"
 source = { editable = "." }
 
+[package.optional-dependencies]
+mypy = [
+    { name = "mypy" },
+]
+
 [package.dev-dependencies]
 dev = [
     { name = "mypy" },
@@ -238,7 +243,8 @@ dev = [
 ]
 
 [package.metadata]
-provides-extras = ["local"]
+requires-dist = [{ name = "mypy", marker = "extra == 'mypy'", specifier = ">=1.18.2" }]
+provides-extras = ["local", "mypy"]
 
 [package.metadata.requires-dev]
 dev = [

@@ -116,7 +116,14 @@ sequence(parallel(increment, stringify), parse)  # incompatible
     source += f"sequence({prefix}increment)\nsequence({prefix}parse)  # incompatible\n"
     example.write_text(source)
     output, errors, status = run_mypy(
-        ["--config-file", str(project / "pyproject.toml"), "--no-pretty", str(example)]
+        [
+            "--config-file",
+            str(project / "pyproject.toml"),
+            "--cache-dir",
+            str(tmp_path / "mypy-cache"),
+            "--no-pretty",
+            str(example),
+        ]
     )
     assert not errors
     assert status == 1

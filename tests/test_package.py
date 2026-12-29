@@ -23,3 +23,16 @@ def test_importing_core_does_not_load_sqlite() -> None:
         ],
         check=True,
     )
+
+
+def test_mypy_plugin_imports_in_a_fresh_process() -> None:
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from fastlifecycle.mypy_plugin import plugin; "
+            "from mypy.plugin import Plugin; "
+            "assert issubclass(plugin('test'), Plugin)",
+        ],
+        check=True,
+    )

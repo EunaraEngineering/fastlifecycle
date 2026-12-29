@@ -211,7 +211,14 @@ JSON-compatible.
 
 The FastLifecycle mypy plugin checks adjacent steps in `sequence()` calls of
 any length, including async jobs, nested groups, and unpacked tuples with
-known steps. Enable it in the mypy configuration used by your editor and CI.
+known steps. Install FastLifecycle with mypy in your development environment.
+
+```bash
+pip install "fastlifecycle[mypy]"
+```
+
+The extra installs mypy alongside the bundled plugin. Enable the plugin in the
+mypy configuration used by your editor and CI.
 
 ```toml
 [tool.mypy]

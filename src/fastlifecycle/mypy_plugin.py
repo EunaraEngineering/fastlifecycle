@@ -2,11 +2,14 @@
 
 from collections.abc import Callable
 
+# Initialize the plugin API before importing mypy's internal type helpers.
+from mypy.plugin import FunctionContext, Plugin
+
+# isort: split
 from mypy.errorcodes import ARG_TYPE
 from mypy.maptype import map_instance_to_supertype
 from mypy.messages import format_type
 from mypy.nodes import ARG_STAR, Expression
-from mypy.plugin import FunctionContext, Plugin
 from mypy.subtypes import is_subtype
 from mypy.typeops import make_simplified_union
 from mypy.types import (
