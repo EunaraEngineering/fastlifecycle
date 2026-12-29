@@ -6,13 +6,16 @@ These descriptions do not execute handlers or write to storage.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Generic, TypeVar
 
 from fastlifecycle.domain.entity import JobDefinition
 
+_Inputs = TypeVar("_Inputs", covariant=True)
+_Output = TypeVar("_Output", covariant=True)
+
 
 @dataclass(frozen=True, slots=True)
-class Group:
+class Group(Generic[_Inputs, _Output]):
     """An immutable ordered sequence or parallel collection of executables."""
 
     kind: str
@@ -25,14 +28,14 @@ class Group:
             raise TypeError("Group children must be jobs or groups.")
 
 
-Executable = JobDefinition[..., Any] | Group
+Executable = JobDefinition[..., Any] | Group[Any, Any]
 
 
-def sequence(*children: Executable) -> Group:
+def sequence(*children: Executable) -> Group[Any, Any]:
     """Pass each child's result to the next child."""
     return Group("sequence", children)
 
 
-def parallel(*children: Executable) -> Group:
+def parallel(*children: Executable) -> Group[Any, Any]:
     """Pass the input to every child and collect results in declaration order."""
     return Group("parallel", children)

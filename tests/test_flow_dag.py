@@ -32,7 +32,7 @@ from fastlifecycle import (
     stay,
     transition_to,
 )
-from fastlifecycle.execution.process import Executable
+from fastlifecycle.execution.process import Executable, Group
 from fastlifecycle.persistence.sqlite import SQLiteStorage
 
 
@@ -88,6 +88,11 @@ def invalid_output(value: int) -> int:
 
 
 @job
+def dynamic_output(value: int) -> object | None:
+    return value
+
+
+@job
 def nonserializable(value: int) -> object:
     return {value}
 
@@ -125,9 +130,10 @@ class Order(Entity):
                 adapt,
                 finish,
             ),
-            "contract": sequence(increment, finish),
+            "contract": Group("sequence", (increment, finish)),
+            "dynamic_contract": Group("sequence", (dynamic_output, finish)),
             "output": sequence(invalid_output, keep),
-            "serialization": sequence(nonserializable, keep),
+            "serialization": Group("sequence", (nonserializable, keep)),
             "patch": invalid_patch,
             "decision": invalid_decision,
             "parallel": parallel(increment, double),
@@ -152,6 +158,7 @@ def setup(path: Path) -> tuple[FastLifecycle, Scheduler, FlowCoordinator]:
         fail,
         invalid_patch,
         invalid_output,
+        dynamic_output,
         nonserializable,
         invalid_decision,
     )
@@ -276,7 +283,8 @@ def test_dag_flow_dispatch_and_finalization_after_restart(tmp_path: Path) -> Non
 @pytest.mark.parametrize(
     ("kind", "quantity", "error"),
     [
-        ("contract", 1, "Invalid value for job argument"),
+        ("contract", 1, "Incompatible sequence: .*increment.*returns int.*finish"),
+        ("dynamic_contract", 1, "Invalid value for job argument"),
         ("output", 1, "Invalid output"),
         ("serialization", 1, "JSON"),
         ("patch", 1, "invalid value for field"),
@@ -297,6 +305,7 @@ def test_rejected_flow_does_not_change_entity(
             await submit(coordinator, kind, quantity=quantity)
         )
         assert await coordinator.run_one()
+        assert (await execution.process() is None) == (kind in {"contract", "parallel"})
         worker = Worker(scheduler)
         while await worker.run_one():
             pass
