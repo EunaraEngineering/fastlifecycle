@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import cast
+from typing import TypedDict, cast
 
 import pytest
 from flow_support import dispatch_and_wait
@@ -41,6 +41,11 @@ class Status(State):
     DONE = "done"
 
 
+class Checks(TypedDict):
+    quantity: int
+    label: str
+
+
 @job
 def increment(value: int) -> int:
     return value + 1
@@ -64,6 +69,21 @@ def finish(value: dict[str, int]) -> FlowDecision:
         outcome="done",
         result=value,
         changes={"quantity": value["quantity"]},
+    )
+
+
+@job
+def label(value: int) -> str:
+    return f"Order {value}"
+
+
+@job
+def finish_named(checks: Checks) -> FlowDecision:
+    return transition_to(
+        Status.DONE,
+        outcome="checked",
+        result=checks,
+        changes={"quantity": checks["quantity"]},
     )
 
 
@@ -120,8 +140,11 @@ class Order(Entity):
 
     @flow
     def update(self, quantity: int, kind: str = "keep") -> FlowPlan:
+        swapped: dict[str, Executable] = {"quantity": label, "label": double}
         plans: dict[str, Executable] = {
             "keep": keep,
+            "named": sequence(parallel(quantity=double, label=label), finish_named),
+            "named_mismatched": sequence(parallel(**swapped), finish_named),
             "fail": sequence(
                 parallel(
                     sequence(fail, increment, double),
@@ -154,6 +177,8 @@ def setup(path: Path) -> tuple[FastLifecycle, Scheduler, FlowCoordinator]:
         double,
         adapt,
         finish,
+        label,
+        finish_named,
         keep,
         fail,
         invalid_patch,
@@ -280,11 +305,36 @@ def test_dag_flow_dispatch_and_finalization_after_restart(tmp_path: Path) -> Non
     asyncio.run(check())
 
 
+def test_named_parallel_feeds_one_flow_decision(tmp_path: Path) -> None:
+    async def check() -> None:
+        path = tmp_path / "flow.db"
+        database(path)
+        lifecycle, scheduler, coordinator = setup(path)
+        await create(lifecycle)
+        execution = coordinator.get_execution(await submit(coordinator, "named"))
+        assert await coordinator.run_one()
+        process = await execution.process()
+        assert process is not None
+        assert [item.dependencies for item in await process.jobs()] == [(), (), (0, 1)]
+        worker = Worker(scheduler)
+        for _ in range(3):
+            assert await worker.run_one()
+        assert len(lifecycle.history(Order, "order")) == 1
+        assert await coordinator.run_one()
+        result = await execution.wait()
+        assert result.result == {"quantity": 10, "label": "Order 5"}
+        assert result.target_state == Status.DONE
+        assert result.version == 2
+
+    asyncio.run(check())
+
+
 @pytest.mark.parametrize(
     ("kind", "quantity", "error"),
     [
         ("contract", 1, "Incompatible sequence: .*increment.*returns int.*finish"),
         ("dynamic_contract", 1, "Invalid value for job argument"),
+        ("named_mismatched", 1, "Invalid value for job argument"),
         ("output", 1, "Invalid output"),
         ("serialization", 1, "JSON"),
         ("patch", 1, "invalid value for field"),

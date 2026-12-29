@@ -48,7 +48,10 @@ def compile_plan(executable: Executable) -> Plan:
                 expression = visit(child, expression)
             return expression
         if isinstance(node, Group):
-            return {"parallel": [visit(child, expression) for child in node.children]}
+            outputs = [visit(child, expression) for child in node.children]
+            if node.names:
+                return {"named_parallel": dict(zip(node.names, outputs, strict=True))}
+            return {"parallel": outputs}
         raise TypeError("Expected a job or group.")
 
     output = visit(executable, {"input": True})
@@ -61,6 +64,10 @@ def references(expression: dict[str, Any]) -> set[int]:
         return {int(expression["job"])}
     if "parallel" in expression:
         return set().union(*(references(child) for child in expression["parallel"]))
+    if "named_parallel" in expression:
+        return set().union(
+            *(references(child) for child in expression["named_parallel"].values())
+        )
     return set()
 
 
@@ -70,4 +77,9 @@ def evaluate(expression: dict[str, Any], input: Any, results: dict[int, Any]) ->
         return results[int(expression["job"])]
     if "parallel" in expression:
         return [evaluate(child, input, results) for child in expression["parallel"]]
+    if "named_parallel" in expression:
+        return {
+            name: evaluate(child, input, results)
+            for name, child in expression["named_parallel"].items()
+        }
     return input

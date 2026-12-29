@@ -18,6 +18,7 @@ from mypy.types import (
     Parameters,
     TupleType,
     Type,
+    TypedDictType,
     TypeOfAny,
     UnionType,
     UnpackType,
@@ -92,6 +93,39 @@ def _group(ctx: FunctionContext, inputs: list[Type], output: Type) -> Type:
     return group.copy_modified(args=[input_types, output])
 
 
+def _input_problem(output: Type, expected: Type, ctx: FunctionContext) -> str | None:
+    actual, target = get_proper_type(output), get_proper_type(expected)
+    if isinstance(actual, TypedDictType) and actual.is_anonymous():
+        if isinstance(target, TypedDictType):
+            missing = target.required_keys - actual.items.keys()
+            extra = actual.items.keys() - target.items.keys()
+            if missing or extra:
+                problems = []
+                if missing:
+                    problems.append(f"missing branches {', '.join(sorted(missing))}")
+                if extra:
+                    problems.append(f"unexpected branches {', '.join(sorted(extra))}")
+                return "has " + " and ".join(problems)
+            for name, value in actual.items.items():
+                problem = _input_problem(value, target.items[name], ctx)
+                if problem is not None:
+                    return f"branch {name!r} {problem}"
+            return None
+        if isinstance(target, Instance) and target.type.fullname == "builtins.dict":
+            key_type = ctx.api.named_generic_type("builtins.str", [])
+            if is_subtype(key_type, target.args[0]):
+                for name, value in actual.items.items():
+                    problem = _input_problem(value, target.args[1], ctx)
+                    if problem is not None:
+                        return f"branch {name!r} {problem}"
+                return None
+    if is_subtype(output, expected, ignore_promotions=True):
+        return None
+    actual_type = format_type(output, ctx.api.options)
+    expected_type = format_type(expected, ctx.api.options)
+    return f"{actual_type} is incompatible with the next step's input {expected_type}"
+
+
 def _sequence(ctx: FunctionContext) -> Type:
     steps = _arguments(ctx)
     if not steps:
@@ -100,21 +134,26 @@ def _sequence(ctx: FunctionContext) -> Type:
     for step, expression in steps[1:]:
         inputs, result = _contract(step)
         for expected in inputs:
-            if not is_subtype(output, expected, ignore_promotions=True):
-                actual_type = format_type(output, ctx.api.options)
-                expected_type = format_type(expected, ctx.api.options)
-                ctx.api.fail(
-                    f"Sequence output {actual_type} is incompatible with the next "
-                    f"step's input {expected_type}",
-                    expression,
-                    code=ARG_TYPE,
-                )
+            problem = _input_problem(output, expected, ctx)
+            if problem is not None:
+                ctx.api.fail(f"Sequence output {problem}", expression, code=ARG_TYPE)
         output = result
     return _group(ctx, first_inputs, output)
 
 
 def _parallel(ctx: FunctionContext) -> Type:
     inputs: list[Type] = []
+    if ctx.arg_types[1]:
+        fields: dict[str, Type] = {}
+        for name, step in zip(ctx.arg_names[1], ctx.arg_types[1], strict=True):
+            accepted, result = _contract(step)
+            inputs.extend(accepted)
+            if name is not None:
+                fields[name] = result
+        if len(fields) != len(ctx.arg_types[1]):
+            return _group(ctx, inputs, _UNKNOWN)
+        fallback = ctx.api.named_generic_type("typing._TypedDict", [])
+        return _group(ctx, inputs, TypedDictType(fields, set(fields), set(), fallback))
     results: list[Type] = []
     for step, _ in _arguments(ctx):
         accepted, result = _contract(step)

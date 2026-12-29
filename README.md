@@ -209,9 +209,53 @@ can be nested, and a job itself can be scheduled. Handlers accept one positional
 input and must accept its JSON representation; inputs and results must be
 JSON-compatible.
 
+Use keyword branches when the next job needs to identify each result.
+`parallel(payment=check_payment, stock=check_stock)` passes a dictionary with
+the `payment` and `stock` keys to the next job. Annotate that job's input with
+a `TypedDict` to declare which names and values it expects.
+
+```python
+from typing import TypedDict
+
+from fastlifecycle import FlowDecision, job, parallel, sequence, stay
+
+
+@job
+def check_payment(order_id: str) -> bool:
+    return bool(order_id)
+
+
+@job
+def check_stock(order_id: str) -> int:
+    return 3 if order_id else 0
+
+
+class Checks(TypedDict):
+    payment: bool
+    stock: int
+
+
+@job
+def decide(checks: Checks) -> FlowDecision:
+    if checks["payment"] and checks["stock"] > 0:
+        return stay(outcome="ready_for_fulfillment")
+    return stay(outcome="awaiting_requirements")
+
+
+plan = sequence(parallel(payment=check_payment, stock=check_stock), decide)
+```
+
+Keyword branch order does not affect the graph or its results. Pass all
+branches by keyword or all by position. Workers must support named branch
+expressions before processing plans that use them.
+
 The FastLifecycle mypy plugin checks adjacent steps in `sequence()` calls of
 any length, including async jobs, nested groups, and unpacked tuples with
-known steps. Install FastLifecycle with mypy in your development environment.
+known steps. For named branches, it checks the result type for each known
+key and reports missing or unexpected keys when the consumer accepts a
+`TypedDict`.
+
+Install FastLifecycle with mypy in your development environment.
 
 ```bash
 pip install "fastlifecycle[mypy]"
