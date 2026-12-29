@@ -71,12 +71,19 @@ class FlowRuntime:
         key = self.coordinator._key(flow, version)
         if self.coordinator._available_flows().get(key) is not flow:
             raise FlowError(f"More than one flow defines the identity {key!r}.")
+        if (
+            self._stop is not None
+            and flow._dag is not None
+            and flow not in self.coordinator._declared_dags
+        ):
+            raise FlowError(f"Load DAG flow {flow.name!r} before starting the service.")
         return version
 
     async def serve(self) -> None:
         if self._stop is not None:
             raise FlowError("The lifecycle service is already running.")
         self._storage.check_compatible()
+        self.coordinator._prepare_declared_dags()
         stop = self._stop = asyncio.Event()
         stopped = self._stopped = asyncio.Event()
         scheduler = self.coordinator.scheduler

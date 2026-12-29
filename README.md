@@ -322,26 +322,31 @@ resolving. This policy does not integrate processes with entity flows.
 
 ### Queued DAG flows
 
-Return a `FlowPlan` with a job composition and its initial input. The same
-`dispatch()` API enqueues ordinary flows and DAGs. It returns a `FlowExecution`
-when SQLite accepts the command. The service runs the flow and either commits a
-direct decision or persists its DAG for the workers. Only the terminal DAG job
-returns a `FlowDecision`.
+Pass a fixed job composition to `@flow(dag=...)` and return its initial input
+from the flow method. The service compiles each imported declared DAG once at
+startup, before workers claim any jobs. Startup checks registered jobs, known
+input and output contracts, named branch keys, and the terminal job. Workers
+validate actual values when executing each command.
+
+The same `dispatch()` API enqueues ordinary flows and DAG flows. An ordinary
+flow returns a `FlowDecision` directly. A declared DAG flow prepares its
+input, then its terminal job returns the `FlowDecision`.
 
 ```python
 import asyncio
+from typing import TypedDict
 
 from fastlifecycle import (
     Entity,
     FastLifecycle,
     FlowDecision,
-    FlowPlan,
     SQLiteStorage,
     State,
     flow,
     job,
     parallel,
     sequence,
+    stay,
     transition_to,
 )
 
@@ -361,18 +366,19 @@ def check_stock(order_id: str) -> int:
     return 3
 
 
-@job
-def adapt_checks(values: list[bool | int]) -> dict[str, int]:
-    paid, stock = values
-    return {"available": int(stock) if paid else 0}
+class Checks(TypedDict):
+    payment: bool
+    stock: int
 
 
 @job
-def conclude(values: dict[str, int]) -> FlowDecision:
+def conclude(checks: Checks) -> FlowDecision:
+    if not checks["payment"]:
+        return stay(outcome="awaiting_payment")
     return transition_to(
         Status.READY,
         outcome="checked",
-        changes={"available": values["available"]},
+        changes={"available": checks["stock"]},
     )
 
 
@@ -381,11 +387,15 @@ class Order(Entity):
     available: int = 0
 
     @flow(is_creation=True)
-    def create(self) -> FlowPlan:
-        return FlowPlan(
-            sequence(parallel(check_payment, check_stock), adapt_checks, conclude),
-            self.entity_id,
-        )
+    def create(self) -> FlowDecision:
+        return stay(outcome="created")
+
+    @flow(
+        dag=sequence(parallel(payment=check_payment, stock=check_stock), conclude),
+        from_states=(Status.NEW,),
+    )
+    def check(self, order_id: str) -> str:
+        return order_id
 
 
 async def main() -> None:
@@ -395,10 +405,17 @@ async def main() -> None:
     serving = asyncio.create_task(service.serve())
     client = FastLifecycle(storage)
     try:
-        execution = await client.dispatch(
+        creation = await client.dispatch(
             Order.create,
             entity_id="order-1",
             idempotency_key="create",
+        )
+        await creation.wait()
+        execution = await client.dispatch(
+            Order.check,
+            entity_id="order-1",
+            idempotency_key="check",
+            order_id="order-1",
         )
         result = await execution.wait()
         print(result.outcome, result.target_state)
@@ -410,8 +427,8 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-- Import the modules that define the entities and jobs on each application
-  instance and point them at the **same SQLite database file**. Instances can
+- Import the modules that define the entities and jobs before starting each
+  service instance and point them at the **same SQLite database file**. Instances can
   claim declarations for different entities concurrently, and workers can run
   independent branches concurrently. For one entity, both queued DAG flows
   and ordinary dispatches share the same database acceptance order. The
@@ -433,7 +450,8 @@ asyncio.run(main())
   Reusing the same entity and idempotency key requires the same flow version,
   inputs, and expected version.
 - Each job takes one JSON-compatible input. `sequence` passes the previous
-  result and `parallel` produces a list in declaration order. When a consumer
+  result. `parallel` produces a list in declaration order for positional
+  branches or a dictionary for named branches. When a consumer
   needs another shape, declare an adapter job. Use Python type annotations for
   input and output contracts. Workers validate actual values at runtime and
   check that results survive JSON serialization. Branches cannot return
@@ -445,8 +463,9 @@ asyncio.run(main())
   external effects since competing or restarted coordinators can evaluate
   them more than once. Keep compatible definitions available while their work
   is outstanding. Set `@flow(version=...)` and `@job(version=...)` for
-  incompatible changes. Flow declarations compute the plan and input without
-  mutating the entity.
+  incompatible changes. DAG input builders read the entity and return input
+  values. The final decision carries entity changes. Flows returning a
+  `FlowPlan` prepare that graph per command.
 - A failed job blocks its direct and indirect dependents. Jobs on independent
   branches can still start and finish while the DAG is `draining`. The entity's
   queue stays blocked until those branches settle, then the flow reports the
@@ -461,7 +480,8 @@ asyncio.run(main())
 For applications that need to own worker lifetimes or select exact versions per
 submission, an explicit `FlowCoordinator` and `Scheduler` can still be wired
 into `FastLifecycle(storage, flow_coordinator=...)`. This uses the explicit
-registrations and worker loops supplied by the application.
+registrations and worker loops supplied by the application. Register jobs with
+the scheduler before registering declared DAG flows with the coordinator.
 
 ### Experimental derived jobs
 
