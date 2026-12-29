@@ -86,6 +86,33 @@ def test_process_composition_and_duplicate_command(tmp_path: Path) -> None:
     asyncio.run(check())
 
 
+def test_named_parallel_idempotency_and_results(tmp_path: Path) -> None:
+    async def check() -> None:
+        path = tmp_path / "jobs.db"
+        scheduler = setup(path)
+        execution = await scheduler.schedule(
+            parallel(next=increment, twice=double), input=4, idempotency_key="named"
+        )
+        reopened = setup(path)
+        duplicate = await reopened.schedule(
+            parallel(twice=double, next=increment), input=4, idempotency_key="named"
+        )
+        assert duplicate.id == execution.id
+        with pytest.raises(ValueError, match="different process"):
+            await reopened.schedule(
+                parallel(next=double, twice=increment), input=4, idempotency_key="named"
+            )
+        assert all(
+            await asyncio.gather(
+                Worker(scheduler).run_one(), Worker(reopened).run_one()
+            )
+        )
+        assert await duplicate.wait() == {"next": 5, "twice": 8}
+        assert [job.attempts[0].number for job in await duplicate.jobs()] == [1, 1]
+
+    asyncio.run(check())
+
+
 def test_process_job_inspection(tmp_path: Path) -> None:
     async def check() -> None:
         scheduler = setup(tmp_path / "jobs.db")
