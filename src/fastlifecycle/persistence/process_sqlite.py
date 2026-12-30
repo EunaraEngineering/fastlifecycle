@@ -11,7 +11,12 @@ from typing import TYPE_CHECKING, Any
 from fastlifecycle.domain.serialization import decode_json, encode_json
 from fastlifecycle.execution.planning import Plan, evaluate
 
+from .definition_sqlite import definition_drain_active, publish_definitions
+
 if TYPE_CHECKING:
+    from collections.abc import Set
+
+    from fastlifecycle.execution.definitions import DagRevision, JobContract
     from fastlifecycle.execution.scheduler import ProcessJob
     from fastlifecycle.persistence.sqlite import SQLiteStorage
 
@@ -74,14 +79,23 @@ class SQLiteProcessStorage:
         self.storage = storage
 
     def schedule(
-        self, plan: Plan, value: object, key: str | None, recovery_policy: str = "retry"
+        self,
+        plan: Plan,
+        value: object,
+        key: str | None,
+        recovery_policy: str,
+        revision: DagRevision,
+        jobs: tuple[JobContract, ...],
     ) -> str:
         """Atomically persist a graph and reject conflicting idempotency keys."""
         self.storage.check_compatible()
         with self.storage._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             try:
-                process_id = self._insert(db, plan, value, key, recovery_policy)
+                revision_id = publish_definitions(db, jobs, (revision,))[revision]
+                process_id = self._insert(
+                    db, plan, value, key, recovery_policy, revision_id
+                )
                 db.execute("COMMIT")
                 return process_id
             except BaseException:
@@ -95,14 +109,10 @@ class SQLiteProcessStorage:
         value: object,
         key: str | None,
         recovery_policy: str,
+        revision_id: int,
     ) -> str:
         input_json = encode_json(value)
-        graph_json = encode_json(
-            [
-                [job.name, job.version, job.input_expression, job.dependencies]
-                for job in plan.jobs
-            ]
-        )
+        graph_json = plan.graph_json()
         output_json = encode_json(plan.output_expression)
         process_id = uuid.uuid4().hex
         if key is not None:
@@ -122,7 +132,7 @@ class SQLiteProcessStorage:
         db.execute(
             "INSERT INTO fastlifecycle_processes "
             "(id,input_json,graph_json,output_expr,status,idempotency_key,"
-            "recovery_policy) VALUES (?,?,?,?,'pending',?,?)",
+            "recovery_policy,dag_revision_id) VALUES (?,?,?,?,'pending',?,?,?)",
             (
                 process_id,
                 input_json,
@@ -130,6 +140,7 @@ class SQLiteProcessStorage:
                 output_json,
                 key,
                 recovery_policy,
+                revision_id,
             ),
         )
         ids: list[int] = []
@@ -156,16 +167,18 @@ class SQLiteProcessStorage:
 
     def claim(
         self,
-        registered: set[tuple[str, str]],
+        registered: Set[tuple[str, str]],
         duration: float,
         *,
         linked_only: bool = False,
+        describe: Callable[[str, str], JobContract] | None = None,
     ) -> Claim | None:
         """Claim one ready or expired job in a SQLite write transaction."""
         with self.storage._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             try:
                 now = self._expire_manual_jobs(db, linked_only=linked_only)
+                draining = definition_drain_active(db)
                 if not linked_only:
                     # For retryable processes, close expired siblings of failed jobs.
                     db.execute(
@@ -192,13 +205,14 @@ class SQLiteProcessStorage:
                     "LEFT JOIN fastlifecycle_flow_dags l ON l.dag_id=p.id "
                     "WHERE p.status IN ('pending','running','draining') AND "
                     "(NOT ? OR l.command_id IS NOT NULL) AND "
+                    "(NOT ? OR p.status!='pending' OR l.command_id IS NOT NULL) AND "
                     "(j.status='pending' OR (j.status='running' "
                     "AND p.recovery_policy='retry' AND j.lease_until<=?)) "
                     "AND NOT EXISTS (SELECT 1 FROM "
                     "fastlifecycle_process_dependencies d "
                     "JOIN fastlifecycle_process_jobs dep ON dep.id=d.dependency_id "
                     "WHERE d.job_id=j.id AND dep.status!='succeeded') ORDER BY j.id",
-                    (linked_only, now),
+                    (linked_only, draining, now),
                 )
                 row = next(
                     (r for r in rows if (r["name"], r["version"]) in registered), None
@@ -206,6 +220,10 @@ class SQLiteProcessStorage:
                 if row is None:
                     db.execute("COMMIT")
                     return None
+                if describe is not None:
+                    publish_definitions(
+                        db, (describe(row["name"], row["version"]),), ()
+                    )
                 token = uuid.uuid4().hex
                 number = int(row["attempts"]) + 1
                 db.execute(
@@ -406,7 +424,8 @@ class SQLiteProcessStorage:
         reason: str,
         action: str,
         result: object = None,
-        validate_output: Callable[[str, str, object, bool], object] | None = None,
+        validate_output: Callable[[str, str, object, bool, str | None], object]
+        | None = None,
     ) -> None:
         """Resolve an uncertain job after verifying the previous executor stopped."""
         if not actor.strip() or not reason.strip():
@@ -418,11 +437,12 @@ class SQLiteProcessStorage:
             try:
                 row = db.execute(
                     "SELECT j.status,j.ordinal,j.name,j.version,p.output_expr, "
-                    "l.command_id, "
+                    "l.command_id,c.contract_json, "
                     "p.status AS process_status FROM "
                     "fastlifecycle_process_jobs j JOIN fastlifecycle_processes p "
                     "ON p.id=j.process_id LEFT JOIN fastlifecycle_flow_dags l "
-                    "ON l.dag_id=p.id WHERE j.id=? AND j.process_id=?",
+                    "ON l.dag_id=p.id LEFT JOIN fastlifecycle_job_contracts c "
+                    "ON c.name=j.name WHERE j.id=? AND j.process_id=?",
                     (job_id, process_id),
                 ).fetchone()
                 if row is None or row["status"] != "uncertain":
@@ -440,7 +460,11 @@ class SQLiteProcessStorage:
                             "job": row["ordinal"]
                         }
                         result = validate_output(
-                            row["name"], row["version"], result, final
+                            row["name"],
+                            row["version"],
+                            result,
+                            final,
+                            row["contract_json"],
                         )
                     encoded = encode_json(result)
                 db.execute(

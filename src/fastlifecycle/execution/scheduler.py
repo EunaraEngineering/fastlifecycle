@@ -11,8 +11,10 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, get_type_hints
 
 from fastlifecycle.domain.entity import JobDefinition, _matches_type
+from fastlifecycle.domain.errors import FlowInputError
 from fastlifecycle.domain.serialization import decode_json, encode_json
 from fastlifecycle.execution.contracts import types_disjoint
+from fastlifecycle.execution.definitions import DagRevision, JobContract
 from fastlifecycle.execution.flow_plan import pack_decision
 from fastlifecycle.execution.planning import Plan, compile_plan
 from fastlifecycle.execution.process import Executable
@@ -74,8 +76,8 @@ class ProcessExecution:
 
     id: str
     _storage: SQLiteProcessStorage
-    _validate_output: Callable[[str, str, object, bool], object] | None = field(
-        default=None, repr=False, compare=False
+    _validate_output: Callable[[str, str, object, bool, str | None], object] | None = (
+        field(default=None, repr=False, compare=False)
     )
 
     async def status(self) -> tuple[str, Any, str | None]:
@@ -130,6 +132,7 @@ class Scheduler:
 
         self._storage = SQLiteProcessStorage(storage)
         self._jobs: dict[tuple[str, str], JobDefinition[..., Any]] = {}
+        self._deployed_jobs: tuple[JobDefinition[..., Any], ...] | None = None
 
     def register(self, *jobs: JobDefinition[..., Any]) -> None:
         """Register single-input handlers; each name and version must be unique."""
@@ -162,14 +165,35 @@ class Scheduler:
             raise ValueError("idempotency_key must not be empty")
         if recovery_policy not in {"retry", "manual"}:
             raise ValueError("recovery_policy must be 'retry' or 'manual'")
-        plan = self._prepare(executable, input)
+        plan, definitions = self._prepare(executable, input)
         process_id = await asyncio.to_thread(
-            self._storage.schedule, plan, input, idempotency_key, recovery_policy
+            self._storage.schedule,
+            plan,
+            input,
+            idempotency_key,
+            recovery_policy,
+            DagRevision.describe(plan),
+            tuple(map(JobContract.describe, definitions)),
         )
         return self.get_execution(process_id)
 
     def _available_jobs(self) -> dict[tuple[str, str], JobDefinition[..., Any]]:
         return self._jobs
+
+    def _deployment_jobs(self) -> tuple[JobDefinition[..., Any], ...]:
+        return tuple(self._available_jobs().values())
+
+    async def _deploy(self, jobs: tuple[JobDefinition[..., Any], ...]) -> None:
+        from fastlifecycle.persistence.definition_sqlite import deploy_definitions
+
+        if jobs != self._deployed_jobs:
+            await deploy_definitions(
+                self._storage.storage,
+                jobs,
+                (),
+                new_job_names=set() if self._linked_only else None,
+            )
+            self._deployed_jobs = jobs
 
     def _plan_jobs(self, plan: Plan) -> tuple[JobDefinition[..., Any], ...]:
         definitions = self._available_jobs()
@@ -183,7 +207,9 @@ class Scheduler:
             jobs.append(definition)
         return tuple(jobs)
 
-    def _prepare(self, executable: Executable, value: object) -> Plan:
+    def _prepare(
+        self, executable: Executable, value: object
+    ) -> tuple[Plan, tuple[JobDefinition[..., Any], ...]]:
         plan = compile_plan(executable)
         definitions = self._plan_jobs(plan)
         for job, definition in zip(plan.jobs, definitions, strict=True):
@@ -191,19 +217,27 @@ class Scheduler:
                 definition.enqueue(value)
             elif "job" in job.input_expression:
                 _check_sequence_edge(definitions[job.dependencies[0]], definition)
-        return plan
+        return plan, definitions
 
     def get_execution(self, process_id: str) -> ProcessExecution:
         """Construct a handle for a previously scheduled execution."""
         return ProcessExecution(process_id, self._storage, self._validate_output)
 
     def _validate_output(
-        self, name: str, version: str, result: object, final: bool
+        self, name: str, version: str, result: object, final: bool, contract: str | None
     ) -> object:
         definition = self._available_jobs().get((name, version))
         if definition is None:
             raise ValueError(
                 f"Register job {(name, version)!r} to validate its output."
+            )
+        if (
+            contract is not None
+            and JobContract.describe(definition).contract_json != contract
+        ):
+            raise FlowInputError(
+                f"Job {(name, version)!r} does not match the stored contract. "
+                "Load the original job to resolve this attempt."
             )
         return _validate_result(definition, result, final)
 
@@ -292,11 +326,14 @@ class Worker:
     async def run_one(self) -> bool:
         """Execute one available job; return false when no job is ready."""
         jobs = self.scheduler._available_jobs()
+        if tuple(jobs.values()) != self.scheduler._deployed_jobs:
+            await self.scheduler._deploy(tuple(jobs.values()))
         claim = await asyncio.to_thread(
             self.scheduler._storage.claim,
-            set(jobs),
+            jobs.keys(),
             self.lease_seconds,
             linked_only=self.scheduler._linked_only,
+            describe=lambda name, version: JobContract.describe(jobs[name, version]),
         )
         if claim is None:
             return False
