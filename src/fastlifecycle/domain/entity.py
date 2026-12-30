@@ -386,17 +386,11 @@ class Flow:
         is_creation: bool = False,
         version: str = "1",
         dag: Executable | None = None,
-        replaces: str | None = None,
     ) -> None:
         if is_creation and from_states:
             raise ValueError("A creation flow cannot specify from_states.")
-        if replaces is not None and (
-            dag is None or not isinstance(replaces, str) or not replaces.strip()
-        ):
-            raise ValueError("A flow rename requires a DAG and a previous flow name.")
         self._function = function
         self._dag = dag
-        self._replaces = replaces
         self.name = function.__name__
         self.sources = tuple(from_states or ())
         self.is_creation = is_creation
@@ -474,7 +468,6 @@ def flow(
     is_creation: bool = False,
     version: str = "1",
     dag: Executable | None = None,
-    replaces: str | None = None,
 ) -> Callable[[Callable[..., object]], Flow]:
     """Declare a publicly dispatchable lifecycle flow."""
 
@@ -486,7 +479,6 @@ def flow(
     is_creation: bool = False,
     version: str = "1",
     dag: Executable | None = None,
-    replaces: str | None = None,
 ) -> Flow | Callable[[Callable[..., object]], Flow]:
     """Declare a flow handler or an input builder for a fixed DAG."""
 
@@ -497,7 +489,6 @@ def flow(
             is_creation=is_creation,
             version=version,
             dag=dag,
-            replaces=replaces,
         )
 
     return decorate if function is None else decorate(function)

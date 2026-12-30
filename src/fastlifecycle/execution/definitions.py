@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from inspect import Parameter, Signature
 from types import UnionType
@@ -153,7 +153,6 @@ class DagRevision:
     graph_json: str
     output_json: str
     flow_contract_json: str
-    replaces: str | None = field(default=None, compare=False)
 
     @classmethod
     def describe(
@@ -168,5 +167,4 @@ class DagRevision:
             plan.graph_json(),
             encode_json(plan.output_expression),
             "null" if flow is None else flow_contract(flow),
-            None if flow is None else flow._replaces,
         )

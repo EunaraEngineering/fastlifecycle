@@ -48,7 +48,7 @@ def order_for(
         state: Status = Status.NEW
 
         if renamed:
-            receive = flow(is_creation=True, dag=dag, replaces="create")(build)
+            receive = flow(is_creation=True, dag=dag)(build)
         else:
             create = flow(is_creation=True, dag=dag)(build)
         if other is not None:
@@ -171,9 +171,8 @@ def test_deployed_revisions_keep_running_and_queued_work(tmp_path: Path) -> None
     asyncio.run(check())
 
 
-@pytest.mark.parametrize("renamed", [False, True])
 def test_deployment_only_waits_for_and_pauses_affected_flows(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, renamed: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     @job
     def normalize(value: int) -> int:
@@ -205,7 +204,7 @@ def test_deployment_only_waits_for_and_pauses_affected_flows(
             await release_report.wait()
             return stay(outcome="reported", result=value)
 
-        path = tmp_path / "rename.db"
+        path = tmp_path / "graph-change.db"
         old_storage, new_storage = SQLiteStorage(path), SQLiteStorage(path)
         old_storage.migrate()
         old_flow = order_for(sequence(original_step, finish), other=run_report)
@@ -226,7 +225,6 @@ def test_deployment_only_waits_for_and_pauses_affected_flows(
 
         updated_flow = order_for(
             sequence(parallel(normalize, normalize), combine),
-            renamed=renamed,
             other=run_report,
         )
         assert updated_flow.owner is not None
@@ -273,7 +271,7 @@ def test_deployment_only_waits_for_and_pauses_affected_flows(
                     for row in db.execute(
                         "SELECT flow FROM fastlifecycle_definition_drains"
                     )
-                } == {"create", updated_flow.name}
+                } == {"create"}
             assert await worker.run_one()
             assert await standalone.wait() == 5
             release_original.set()
@@ -304,7 +302,84 @@ def test_deployment_only_waits_for_and_pauses_affected_flows(
             assert db.execute(
                 "SELECT flow FROM fastlifecycle_dag_revisions "
                 "WHERE entity_type != '' ORDER BY id"
-            ).fetchall() == [("create",), ("report",), (updated_flow.name,)]
+            ).fetchall() == [("create",), ("report",), ("create",)]
+
+    asyncio.run(check())
+
+
+def test_new_flow_name_runs_while_original_name_drains(tmp_path: Path) -> None:
+    @job
+    def finish(value: int) -> FlowDecision:
+        return stay(outcome="created", result=value)
+
+    @job
+    def receive(value: int) -> FlowDecision:
+        return stay(outcome="received", result=value * 2)
+
+    async def check() -> None:
+        path = tmp_path / "new-name.db"
+        original_storage, new_storage = SQLiteStorage(path), SQLiteStorage(path)
+        original_storage.migrate()
+        old_scheduler, new_scheduler = (
+            Scheduler(original_storage),
+            Scheduler(new_storage),
+        )
+        old_scheduler.register(finish)
+        new_scheduler.register(receive)
+        original = order_for(finish)
+        named_flow = order_for(receive, renamed=True)
+        old_coordinator = FlowCoordinator(old_scheduler)
+        old_coordinator.register(original)
+        new_coordinator = FlowCoordinator(new_scheduler)
+        new_coordinator.register(named_flow)
+        old_app = FastLifecycle(original_storage, flow_coordinator=old_coordinator)
+        new_app = FastLifecycle(new_storage, flow_coordinator=new_coordinator)
+
+        active = await old_app.dispatch(
+            original, entity_id="active", idempotency_key="create", value=2
+        )
+        assert await old_coordinator.run_one()
+        pending = await old_app.dispatch(
+            original, entity_id="pending", idempotency_key="create", value=3
+        )
+
+        new = await asyncio.wait_for(
+            new_app.dispatch(
+                named_flow, entity_id="new", idempotency_key="receive", value=4
+            ),
+            5,
+        )
+        assert await new_coordinator.run_one()
+        assert await Worker(new_scheduler).run_one()
+        assert await new_coordinator.run_one()
+        assert (await new.wait()).result == 8
+        assert await active.status() == ("running", None)
+        assert await pending.status() == ("pending", None)
+
+        old_worker = Worker(old_scheduler)
+        assert await old_worker.run_one()
+        assert await old_coordinator.run_one()
+        assert (await active.wait()).result == 2
+        assert await old_coordinator.run_one()
+        assert await old_worker.run_one()
+        assert await old_coordinator.run_one()
+        assert (await pending.wait()).result == 3
+
+        with sqlite3.connect(path) as db:
+            assert db.execute(
+                "SELECT flow FROM fastlifecycle_dag_revisions ORDER BY id"
+            ).fetchall() == [("create",), ("receive",)]
+            assert db.execute(
+                "SELECT flow,status FROM fastlifecycle_flow_queue ORDER BY id"
+            ).fetchall() == [
+                ("create", "completed"),
+                ("create", "completed"),
+                ("receive", "completed"),
+            ]
+            assert (
+                db.execute("SELECT 1 FROM fastlifecycle_definition_drains").fetchone()
+                is None
+            )
 
     asyncio.run(check())
 
@@ -348,7 +423,7 @@ def test_stopping_waiting_service_releases_its_drain(
             original, entity_id="pending", idempotency_key="create", value=2
         )
 
-        updated = order_for(replacement_finish, renamed=True)
+        updated = order_for(replacement_finish)
         monkeypatch.setattr(flow_runtime, "_loaded_flows", lambda: [updated])
         monkeypatch.setattr(flow_runtime, "_loaded_jobs", lambda: [replacement_finish])
         app = FastLifecycle(SQLiteStorage(storage.path))
@@ -419,6 +494,10 @@ def test_deployment_writer_lock_blocks_dispatch_from_another_service(
     def finish(value: int) -> FlowDecision:
         return stay(outcome="created", result=value)
 
+    @job
+    def updated_finish(value: int) -> FlowDecision:
+        return stay(outcome="created", result=value + 1)
+
     entered, release = Event(), Event()
     in_progress = definition_sqlite._executions_in_progress
 
@@ -441,9 +520,9 @@ def test_deployment_writer_lock_blocks_dispatch_from_another_service(
         app = FastLifecycle(store, flow_coordinator=old)
 
         other_scheduler = Scheduler(SQLiteStorage(path))
-        other_scheduler.register(finish)
+        other_scheduler.register(updated_finish)
         new = FlowCoordinator(other_scheduler)
-        new.register(order_for(finish, renamed=True))
+        new.register(order_for(updated_finish))
         monkeypatch.setattr(definition_sqlite, "_executions_in_progress", hold_lock)
 
         publication = asyncio.create_task(new._prepare_declared_dags())

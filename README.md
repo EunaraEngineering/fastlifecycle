@@ -522,9 +522,10 @@ Services can still enqueue commands for registered definitions. Workers can
 keep claiming jobs of flows that already started, and coordinators can finalize
 them. Keep the services that provide those definitions running through the
 drain. Uncertain executions of the affected flows need resolution before
-publication. To rename a DAG flow, declare its previous name on the replacement
-with `@flow(dag=..., replaces="fulfill")`. The first publication then pauses
-both names. Historical commands keep their original identity and revision.
+publication. Renaming a flow registers an independent flow under the new name.
+Direct new commands to that name, and keep a service with the original
+definition available until its accepted commands finish. Those commands keep
+their original identity and revision.
 
 The drain pauses new claims through a shared SQLite record with a renewable
 lease. On shutdown the waiting service releases its lease. If the service

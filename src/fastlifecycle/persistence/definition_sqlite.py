@@ -199,9 +199,6 @@ def _affected_flows(
         ).fetchone()
         if registered is not None:
             affected.add(key)
-        elif revision.replaces is not None:
-            affected.add((revision.entity_type, revision.replaces))
-            affected.add(key)
     return affected
 
 
