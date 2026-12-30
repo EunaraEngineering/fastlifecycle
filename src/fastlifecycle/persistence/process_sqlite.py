@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 from fastlifecycle.domain.serialization import decode_json, encode_json
 from fastlifecycle.execution.planning import Plan, evaluate
 
-from .definition_sqlite import definition_drain_active, publish_definitions
+from .definition_sqlite import publish_definitions
 
 if TYPE_CHECKING:
     from collections.abc import Set
@@ -178,7 +178,6 @@ class SQLiteProcessStorage:
             db.execute("BEGIN IMMEDIATE")
             try:
                 now = self._expire_manual_jobs(db, linked_only=linked_only)
-                draining = definition_drain_active(db)
                 if not linked_only:
                     # For retryable processes, close expired siblings of failed jobs.
                     db.execute(
@@ -205,14 +204,13 @@ class SQLiteProcessStorage:
                     "LEFT JOIN fastlifecycle_flow_dags l ON l.dag_id=p.id "
                     "WHERE p.status IN ('pending','running','draining') AND "
                     "(NOT ? OR l.command_id IS NOT NULL) AND "
-                    "(NOT ? OR p.status!='pending' OR l.command_id IS NOT NULL) AND "
                     "(j.status='pending' OR (j.status='running' "
                     "AND p.recovery_policy='retry' AND j.lease_until<=?)) "
                     "AND NOT EXISTS (SELECT 1 FROM "
                     "fastlifecycle_process_dependencies d "
                     "JOIN fastlifecycle_process_jobs dep ON dep.id=d.dependency_id "
                     "WHERE d.job_id=j.id AND dep.status!='succeeded') ORDER BY j.id",
-                    (linked_only, draining, now),
+                    (linked_only, now),
                 )
                 row = next(
                     (r for r in rows if (r["name"], r["version"]) in registered), None

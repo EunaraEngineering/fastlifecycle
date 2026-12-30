@@ -5,11 +5,12 @@ from __future__ import annotations
 import os
 import socket
 import sqlite3
+import time
 from typing import TYPE_CHECKING, cast
 
 from fastlifecycle.domain.errors import FlowError
 
-from .definition_sqlite import definition_drain_active, publish_definitions
+from .definition_sqlite import _FLOW_DRAIN, publish_definitions
 from .process_sqlite import SQLiteProcessStorage
 from .sqlite import _timestamp
 
@@ -72,15 +73,15 @@ class SQLiteFlowDagStorage:
     ) -> sqlite3.Row | None:
         with self.storage._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            if definition_drain_active(db):
-                return None
             rows = db.execute(
                 "SELECT q.* FROM fastlifecycle_flow_queue q "
                 "WHERE q.status='pending' AND q.flow_version IS NOT NULL "
+                f"AND NOT EXISTS ({_FLOW_DRAIN}) "
                 "AND NOT EXISTS (SELECT 1 FROM fastlifecycle_flow_queue p "
                 "WHERE p.entity_type=q.entity_type AND p.entity_id=q.entity_id "
                 "AND p.id<q.id AND p.status IN ('pending','running','uncertain')) "
-                "ORDER BY q.id"
+                "ORDER BY q.id",
+                (time.time(),),
             )
             for row in rows:
                 if (
