@@ -49,6 +49,9 @@ class _DiscoveredCoordinator(FlowCoordinator):
 class _DiscoveredScheduler(Scheduler):
     _linked_only = True
 
+    def _deployment_jobs(self) -> tuple[JobDefinition[..., Any], ...]:
+        return tuple(_loaded_jobs())
+
     def _available_jobs(self) -> dict[tuple[str, str], JobDefinition[..., Any]]:
         return _unique_definitions(
             ((job.name, job.definition_version), job) for job in _loaded_jobs()
@@ -74,7 +77,7 @@ class FlowRuntime:
         if (
             self._stop is not None
             and flow._dag is not None
-            and flow not in self.coordinator._declared_dags
+            and (flow, version) not in self.coordinator._dag_revision_ids
         ):
             raise FlowError(f"Load DAG flow {flow.name!r} before starting the service.")
         return version

@@ -31,7 +31,7 @@ from fastlifecycle.domain.errors import (
 from fastlifecycle.domain.serialization import decode_json as _decode
 from fastlifecycle.domain.serialization import encode_json as _encode
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 
 def _timestamp() -> str:
@@ -84,6 +84,7 @@ class FlowQueueRecord:
     finished_at: str | None
     error: str | None
     dag_process_id: str | None = None
+    dag_revision_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,6 +130,7 @@ class SQLiteStorage:
         owner: str,
         flow_version: str | None = None,
         expected_version: int | None = None,
+        dag_revision_id: int | None = None,
     ) -> tuple[int, bool]:
         """Persist a command before its handler is invoked."""
         inputs_json = _encode(inputs)
@@ -177,8 +179,8 @@ class SQLiteStorage:
                     "INSERT INTO fastlifecycle_flow_queue "
                     "(entity_type, entity_id, flow, idempotency_key, inputs_json, "
                     "status, owner, process_id, hostname, created_at, flow_version, "
-                    "expected_version, finished_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "expected_version, finished_at, dag_revision_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         entity_type,
                         entity_id,
@@ -193,6 +195,7 @@ class SQLiteStorage:
                         flow_version,
                         expected_version,
                         now if committed is not None else None,
+                        dag_revision_id,
                     ),
                 )
                 assert cursor.lastrowid is not None
@@ -241,8 +244,10 @@ class SQLiteStorage:
         self.check_compatible()
         with self._connect() as connection:
             rows = connection.execute(
-                "SELECT q.*, l.dag_id FROM fastlifecycle_flow_queue q "
+                "SELECT q.*, l.dag_id, COALESCE(q.dag_revision_id, p.dag_revision_id) "
+                "AS execution_revision_id FROM fastlifecycle_flow_queue q "
                 "LEFT JOIN fastlifecycle_flow_dags l ON l.command_id=q.id "
+                "LEFT JOIN fastlifecycle_processes p ON p.id=l.dag_id "
                 "WHERE q.entity_type = ? AND q.entity_id = ? ORDER BY q.id",
                 (entity_type, entity_id),
             ).fetchall()
@@ -261,6 +266,7 @@ class SQLiteStorage:
                 finished_at=row["finished_at"],
                 error=row["error"],
                 dag_process_id=row["dag_id"],
+                dag_revision_id=row["execution_revision_id"],
             )
             for row in rows
         ]
@@ -456,6 +462,11 @@ class SQLiteStorage:
                         "RENAME COLUMN dag_version TO flow_version"
                     )
                     version = 10
+                if version < 11:
+                    from .definition_sqlite import migrate_definition_schema
+
+                    migrate_definition_schema(connection)
+                    version = 11
                 connection.execute("DELETE FROM fastlifecycle_schema_version")
                 connection.execute(
                     "INSERT INTO fastlifecycle_schema_version(version) VALUES (?)",

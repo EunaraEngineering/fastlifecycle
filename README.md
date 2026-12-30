@@ -461,9 +461,7 @@ asyncio.run(main())
   after a restart. The entity fields, version, transition history, and command
   completion commit together. Keep invariants deterministic and free of
   external effects since competing or restarted coordinators can evaluate
-  them more than once. Keep compatible definitions available while their work
-  is outstanding. Set `@flow(version=...)` and `@job(version=...)` for
-  incompatible changes. DAG input builders read the entity and return input
+  them more than once. DAG input builders read the entity and return input
   values. The final decision carries entity changes. Flows returning a
   `FlowPlan` prepare that graph per command.
 - A failed job blocks its direct and indirect dependents. Jobs on independent
@@ -482,6 +480,49 @@ submission, an explicit `FlowCoordinator` and `Scheduler` can still be wired
 into `FastLifecycle(storage, flow_coordinator=...)`. This uses the explicit
 registrations and worker loops supplied by the application. Register jobs with
 the scheduler before registering declared DAG flows with the coordinator.
+
+#### Deploying DAG changes
+
+Each declared DAG is registered as a revision of its entity flow. The revision
+captures the job names and versions, dependencies, input wiring, output
+expression, and the flow's declared contract. Dispatch pins the revision before
+the command is accepted. A retry with the same idempotency key and inputs returns
+the original command, including its original revision. Changing the graph
+creates a new revision for new commands. Coordinators claim pending commands
+only for revisions they provide. Once a process is attached, workers continue
+using its saved graph. A coordinator with the same flow version and declared
+contract can finalize its saved decision after a topology change.
+
+A DAG job name identifies one input and output contract across job versions in
+the shared database. The service rejects a different declared signature,
+default, or type under that name at startup, before polling. For a changed
+contract, give the job a new name, update the DAG, and keep the original handler
+available to finish earlier work. The comparison is deliberately conservative
+and includes nested `TypedDict` fields. Unannotated values are treated as `Any`.
+
+Job bodies and flow builders are application code. When their behavior changes,
+publish a new `@job(version=...)` or `@flow(version=...)` as appropriate. Keep
+the earlier code available while its commands or jobs are outstanding. In a
+rolling deployment, keep a coordinator for the previous declared revision
+until its pending commands have attached their processes. Keep workers for the
+job versions used by those processes through completion. A flow that returns
+`FlowPlan` chooses its graph when the handler runs. It saves the revision when
+it attaches the process. Bump that flow's version when its graph selection
+logic changes so queued commands still run through the previous builder.
+
+Startup runs a definition migration against the shared SQLite database before
+starting workers. A write transaction serializes competing services and
+commits the deployment's new definitions as a unit. Identical registrations
+reuse their revision, and a contract collision rolls back the whole migration.
+Standalone processes and dynamic `FlowPlan` graphs register their revisions in
+the transaction that creates the process.
+
+The database records each committed definition migration in
+`fastlifecycle_definition_migrations`, each registered contract in
+`fastlifecycle_job_contracts`, and each graph in `fastlifecycle_dag_revisions`.
+`dag_revision_id` links a process or a declared command to its revision, and
+`storage.flows_for_entity(...)` exposes that ID for inspection. Earlier
+definitions stay available for audit after later deployments.
 
 ### Experimental derived jobs
 
@@ -697,6 +738,14 @@ Previously queued DAGs retain their versions and can resume after migration.
 Drain ordinary commands submitted by the old caller-owned executor before
 upgrading. Legacy commands that remain pending or running require audited
 resolution because the old queue did not record the expected entity version.
+
+SQLite schema v11 adds the definition catalog and revision links. Apply the
+schema migration once with `fastlifecycle-migrate` before starting v11 services.
+For this initial upgrade, drain any queued declared DAG commands that have yet
+to attach their process. Earlier schemas did not save their declaration at
+enqueue time. Already attached processes retain their saved graphs, results,
+and attempts. Bring their original application definitions to the first v11
+deployment. Subsequent DAG changes use the startup definition migration.
 
 ### Persistence semantics and limits
 

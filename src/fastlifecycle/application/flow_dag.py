@@ -16,6 +16,7 @@ from fastlifecycle.domain.errors import (
 )
 from fastlifecycle.domain.serialization import decode_json, encode_json
 from fastlifecycle.execution.contracts import result_annotation, validate_declared_dag
+from fastlifecycle.execution.definitions import DagRevision, JobContract, flow_contract
 from fastlifecycle.execution.flow_plan import FlowPlan, unpack_decision
 from fastlifecycle.execution.local import LocalExecution
 from fastlifecycle.execution.planning import Plan, compile_plan
@@ -117,6 +118,8 @@ class FlowCoordinator:
         self._flows: dict[tuple[str, str, str], Flow] = {}
         self._dispatch_versions: dict[Flow, str] = {}
         self._declared_dags: dict[Flow, _DeclaredDag] = {}
+        self._dag_revision_ids: dict[tuple[Flow, str], int] = {}
+        self._deployed = False
 
     @staticmethod
     def _key(flow: Flow, version: str) -> tuple[str, str, str]:
@@ -136,13 +139,45 @@ class FlowCoordinator:
                 self._declared_dags[flow] = self._compile_declared_dag(flow)
             self._flows[key] = flow
             self._dispatch_versions[flow] = version
+            self._deployed = False
 
     def _prepare_declared_dags(self) -> None:
-        self._declared_dags = {
-            flow: self._compile_declared_dag(flow)
-            for flow in self._available_flows().values()
-            if flow._dag is not None
+        from fastlifecycle.persistence.definition_sqlite import deploy_definitions
+
+        jobs = self.scheduler._deployment_jobs()
+        revisions: dict[tuple[Flow, str], DagRevision] = {}
+        for key, flow in self._available_flows().items():
+            if flow._dag is None:
+                continue
+            declared = self._declared_dags.get(flow)
+            if declared is None:
+                try:
+                    declared = self._compile_declared_dag(flow)
+                except FlowInputError:
+                    # Report a stored job collision even if it also breaks an edge.
+                    deploy_definitions(
+                        self._store.storage, jobs, (), new_job_names=set()
+                    )
+                    raise
+                self._declared_dags[flow] = declared
+            revisions[flow, key[2]] = DagRevision.describe(
+                declared.plan, key=key, flow=flow
+            )
+        new_job_names = None
+        if self.scheduler._linked_only:
+            new_job_names = {
+                job.name
+                for flow, _ in revisions
+                for job in self._declared_dags[flow].plan.jobs
+            }
+        ids = deploy_definitions(
+            self._store.storage, jobs, revisions.values(), new_job_names=new_job_names
+        )
+        self._dag_revision_ids = {
+            key: ids[revision] for key, revision in revisions.items()
         }
+        self.scheduler._deployed_jobs = tuple(self.scheduler._available_jobs().values())
+        self._deployed = True
 
     def _compile_declared_dag(self, flow: Flow) -> _DeclaredDag:
         assert flow._dag is not None and flow.owner is not None
@@ -181,6 +216,11 @@ class FlowCoordinator:
         flow.validate_arguments(inputs)
         restored = decode_json(encode_json(inputs))
         flow.validate_arguments(restored)
+        revision_id = None
+        if flow._dag is not None:
+            if not self._deployed or (flow, version) not in self._dag_revision_ids:
+                self._prepare_declared_dags()
+            revision_id = self._dag_revision_ids[flow, version]
         storage = self._store.storage
         await asyncio.to_thread(storage.check_compatible)
         command_id, submitted = await asyncio.to_thread(
@@ -193,6 +233,7 @@ class FlowCoordinator:
             owner=uuid.uuid4().hex,
             flow_version=version,
             expected_version=expected_version,
+            dag_revision_id=revision_id,
         )
         return FlowExecution(command_id, self, not submitted)
 
@@ -209,6 +250,8 @@ class FlowCoordinator:
         command_id = int(row["id"])
         started = False
         declared = self._declared_dags.get(flow)
+        revision: DagRevision | None = None
+        contracts: tuple[JobContract, ...] = ()
         try:
             inputs = decode_json(row["inputs_json"])
             snapshot = await asyncio.to_thread(
@@ -246,17 +289,33 @@ class FlowCoordinator:
                 )
             if declared is None:
                 assert isinstance(result, FlowPlan)
-                plan = self.scheduler._prepare(result.executable, result.input)
+                plan, definitions = self.scheduler._prepare(
+                    result.executable, result.input
+                )
                 if "job" not in plan.output_expression:
                     raise InvalidFlowDecisionError(
                         "A flow DAG must end in a single job."
                     )
                 value = result.input
+                revision = DagRevision.describe(
+                    plan, key=self._key(flow, row["flow_version"]), flow=flow
+                )
+                contracts = tuple(map(JobContract.describe, definitions))
             else:
                 plan, value = declared.plan, result
                 for job in declared.roots:
                     job.enqueue(value)
-        except (FlowError, TypeError, ValueError) as error:
+            await asyncio.to_thread(
+                self._store.attach,
+                command_id,
+                owner,
+                version,
+                plan,
+                value,
+                revision,
+                contracts,
+            )
+        except (FlowError, NameError, TypeError, ValueError) as error:
             await asyncio.to_thread(
                 storage.settle_flow,
                 command_id=command_id,
@@ -265,9 +324,6 @@ class FlowCoordinator:
                 error=f"{type(error).__name__}: {error}",
             )
             return
-        await asyncio.to_thread(
-            self._store.attach, command_id, owner, version, plan, value
-        )
 
     async def _commit(
         self,
@@ -327,31 +383,51 @@ class FlowCoordinator:
     def _available_flows(self) -> dict[tuple[str, str, str], Flow]:
         return self._flows
 
+    def _can_finalize(self, row: sqlite3.Row, flow: Flow) -> bool:
+        recorded: str | None = row["recorded_flow_contract"]
+        if recorded is not None:
+            return recorded == flow_contract(flow)
+        if flow._dag is None:
+            return True
+        declared = self._declared_dags.get(flow)
+        return declared is not None and (
+            declared.plan.graph_json(),
+            encode_json(declared.plan.output_expression),
+        ) == (row["graph_json"], row["output_expr"])
+
     async def run_one(self) -> bool:
         """Finalize or start one compatible command. Jobs run in separate workers."""
         await asyncio.to_thread(self._store.storage.check_compatible)
-        flows = self._available_flows()
+        if not self._deployed:
+            self._prepare_declared_dags()
+        registered = self._available_flows()
+        flows = {
+            (*key, self._dag_revision_ids.get((flow, key[2]))): flow
+            for key, flow in registered.items()
+            if flow._dag is None or (flow, key[2]) in self._dag_revision_ids
+        }
         for row in await asyncio.to_thread(self._store.ready):
-            flow = flows.get((row["entity_type"], row["flow"], row["flow_version"]))
-            if flow is not None:
+            flow = registered.get(
+                (row["entity_type"], row["flow"], row["flow_version"])
+            )
+            if flow is not None and self._can_finalize(row, flow):
                 await self._finalize(row, flow)
                 return True
         owner = uuid.uuid4().hex
-        ready = {
-            key
-            for key, flow in flows.items()
-            if flow._dag is None or flow in self._declared_dags
-        }
-        row_or_none = await asyncio.to_thread(self._store.claim, ready, owner)
+        row_or_none = await asyncio.to_thread(self._store.claim, set(flows), owner)
         if row_or_none is None:
             return False
-        key = (
-            row_or_none["entity_type"],
-            row_or_none["flow"],
-            row_or_none["flow_version"],
-        )
-        await self._execute(row_or_none, flows[key], owner)
+        await self._execute(row_or_none, flows[self._queued_key(row_or_none)], owner)
         return True
+
+    @staticmethod
+    def _queued_key(row: sqlite3.Row) -> tuple[str, str, str, int | None]:
+        return (
+            row["entity_type"],
+            row["flow"],
+            row["flow_version"],
+            row["dag_revision_id"],
+        )
 
     async def run(self, *, poll_interval: float = 0.1) -> None:
         """Poll independently of clients that submit or wait for commands."""

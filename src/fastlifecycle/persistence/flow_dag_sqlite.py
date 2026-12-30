@@ -9,10 +9,12 @@ from typing import TYPE_CHECKING, cast
 
 from fastlifecycle.domain.errors import FlowError
 
+from .definition_sqlite import publish_definitions
 from .process_sqlite import SQLiteProcessStorage
 from .sqlite import _timestamp
 
 if TYPE_CHECKING:
+    from fastlifecycle.execution.definitions import DagRevision, JobContract
     from fastlifecycle.execution.planning import Plan
 
     from .sqlite import SQLiteStorage
@@ -66,7 +68,7 @@ class SQLiteFlowDagStorage:
         return cast(sqlite3.Row, row)
 
     def claim(
-        self, compatible: set[tuple[str, str, str]], owner: str
+        self, compatible: set[tuple[str, str, str, int | None]], owner: str
     ) -> sqlite3.Row | None:
         with self.storage._connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -79,7 +81,12 @@ class SQLiteFlowDagStorage:
                 "ORDER BY q.id"
             )
             for row in rows:
-                if (row["entity_type"], row["flow"], row["flow_version"]) in compatible:
+                if (
+                    row["entity_type"],
+                    row["flow"],
+                    row["flow_version"],
+                    row["dag_revision_id"],
+                ) in compatible:
                     db.execute(
                         "UPDATE fastlifecycle_flow_queue SET status='running', "
                         "owner=?, process_id=?, hostname=?, started_at=? WHERE id=?",
@@ -95,18 +102,31 @@ class SQLiteFlowDagStorage:
         return None
 
     def attach(
-        self, command_id: int, owner: str, version: int, plan: Plan, value: object
+        self,
+        command_id: int,
+        owner: str,
+        version: int,
+        plan: Plan,
+        value: object,
+        revision: DagRevision | None,
+        jobs: tuple[JobContract, ...],
     ) -> None:
         with self.storage._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             held = db.execute(
-                "SELECT 1 FROM fastlifecycle_flow_queue "
+                "SELECT dag_revision_id FROM fastlifecycle_flow_queue "
                 "WHERE id=? AND status='running' AND owner=?",
                 (command_id, owner),
             ).fetchone()
             if held is None:
                 raise FlowError(f"Flow command {command_id} is no longer owned.")
-            dag_id = SQLiteProcessStorage._insert(db, plan, value, None, "manual")
+            revision_id = held["dag_revision_id"]
+            if revision is not None:
+                revision_id = publish_definitions(db, jobs, (revision,))[revision]
+            assert isinstance(revision_id, int)
+            dag_id = SQLiteProcessStorage._insert(
+                db, plan, value, None, "manual", revision_id
+            )
             db.execute(
                 "INSERT INTO fastlifecycle_flow_dags(command_id,dag_id,base_version) "
                 "VALUES (?,?,?)",
@@ -133,10 +153,12 @@ class SQLiteFlowDagStorage:
                 (_timestamp(),),
             )
             return db.execute(
-                "SELECT q.*,l.base_version,p.result_json "
+                "SELECT q.*,l.base_version,p.result_json,p.graph_json,p.output_expr, "
+                "d.flow_contract_json AS recorded_flow_contract "
                 "FROM fastlifecycle_flow_queue q "
                 "JOIN fastlifecycle_flow_dags l ON l.command_id=q.id "
                 "JOIN fastlifecycle_processes p ON p.id=l.dag_id "
+                "LEFT JOIN fastlifecycle_dag_revisions d ON d.id=p.dag_revision_id "
                 "WHERE q.status='running' AND p.status='succeeded' ORDER BY q.id"
             ).fetchall()
 

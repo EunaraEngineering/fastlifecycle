@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from fastlifecycle.domain.entity import JobDefinition
+from fastlifecycle.domain.serialization import encode_json
 from fastlifecycle.execution.process import Executable, Group
 
 
@@ -25,6 +26,14 @@ class Plan:
 
     jobs: tuple[PlannedJob, ...]
     output_expression: dict[str, Any]
+
+    def graph_json(self) -> str:
+        return encode_json(
+            [
+                [job.name, job.version, job.input_expression, job.dependencies]
+                for job in self.jobs
+            ]
+        )
 
 
 def compile_plan(executable: Executable) -> Plan:
