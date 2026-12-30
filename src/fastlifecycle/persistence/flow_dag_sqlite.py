@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, cast
 
 from fastlifecycle.domain.errors import FlowError
 
-from .definition_sqlite import publish_definitions
+from .definition_sqlite import definition_drain_active, publish_definitions
 from .process_sqlite import SQLiteProcessStorage
 from .sqlite import _timestamp
 
@@ -72,6 +72,8 @@ class SQLiteFlowDagStorage:
     ) -> sqlite3.Row | None:
         with self.storage._connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            if definition_drain_active(db):
+                return None
             rows = db.execute(
                 "SELECT q.* FROM fastlifecycle_flow_queue q "
                 "WHERE q.status='pending' AND q.flow_version IS NOT NULL "

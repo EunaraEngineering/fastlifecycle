@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
+import uuid
 from typing import TYPE_CHECKING, Any
 
-from fastlifecycle.domain.errors import FlowError, FlowInputError
+from fastlifecycle.domain.errors import FlowInputError
 from fastlifecycle.execution.definitions import JobContract
 
 from .sqlite import _timestamp
@@ -17,6 +20,9 @@ if TYPE_CHECKING:
     from fastlifecycle.execution.definitions import DagRevision
 
     from .sqlite import SQLiteStorage
+
+_POLL_INTERVAL = 0.1
+_DRAIN_LEASE_SECONDS = 30.0
 
 
 def migrate_definition_schema(db: Connection) -> None:
@@ -48,15 +54,72 @@ def migrate_definition_schema(db: Connection) -> None:
             )
 
 
-def deploy_definitions(
+def migrate_definition_drain_schema(db: Connection) -> None:
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS fastlifecycle_definition_drains ("
+        "token TEXT PRIMARY KEY, expires_at REAL NOT NULL)"
+    )
+
+
+def definition_drain_active(db: Connection) -> bool:
+    return (
+        db.execute(
+            "SELECT 1 FROM fastlifecycle_definition_drains "
+            "WHERE expires_at > ? LIMIT 1",
+            (time.time(),),
+        ).fetchone()
+        is not None
+    )
+
+
+async def deploy_definitions(
     storage: SQLiteStorage,
-    jobs: Iterable[JobDefinition[..., Any]],
-    revisions: Iterable[DagRevision],
+    jobs: tuple[JobDefinition[..., Any], ...],
+    revisions: tuple[DagRevision, ...],
     *,
     new_job_names: set[str] | None = None,
-) -> dict[DagRevision, int]:
-    """Run a definition migration to completion before exposing this deployment."""
-    storage.check_compatible()
+    stop: asyncio.Event | None = None,
+) -> dict[DagRevision, int] | None:
+    """Wait for running work to settle before publishing a definition change."""
+    await asyncio.to_thread(storage.check_compatible)
+    token = uuid.uuid4().hex
+    result = None
+    try:
+        while stop is None or not stop.is_set():
+            attempt = asyncio.create_task(
+                asyncio.to_thread(
+                    _deploy_step, storage, jobs, revisions, new_job_names, token
+                )
+            )
+            try:
+                result = await asyncio.shield(attempt)
+            except asyncio.CancelledError:
+                # Finish a possible lease write before removing this deployment's row.
+                await asyncio.gather(attempt, return_exceptions=True)
+                raise
+            if result is not None:
+                return result
+            await asyncio.sleep(_POLL_INTERVAL)
+        return None
+    finally:
+        if result is None:
+            await asyncio.to_thread(_release_drain, storage, token)
+
+
+def _release_drain(storage: SQLiteStorage, token: str) -> None:
+    with storage._connect() as db:
+        db.execute(
+            "DELETE FROM fastlifecycle_definition_drains WHERE token=?", (token,)
+        )
+
+
+def _deploy_step(
+    storage: SQLiteStorage,
+    jobs: Iterable[JobDefinition[..., Any]],
+    revisions: tuple[DagRevision, ...],
+    new_job_names: set[str] | None,
+    token: str,
+) -> dict[DagRevision, int] | None:
     with storage._connect() as db:
         db.execute("BEGIN IMMEDIATE")
         if new_job_names is not None:
@@ -66,38 +129,114 @@ def deploy_definitions(
             }
             names = known | new_job_names
             jobs = (job for job in jobs if job.name in names)
-        return publish_definitions(
-            db, map(JobContract.describe, jobs), revisions, deploying=True
+        pending_jobs = _new_job_contracts(db, map(JobContract.describe, jobs))
+        existing = _revision_ids(db, revisions)
+        revising = any(
+            revision_id is None
+            and db.execute(
+                "SELECT 1 FROM fastlifecycle_dag_revisions WHERE entity_type=? LIMIT 1",
+                (revision.entity_type,),
+            ).fetchone()
+            is not None
+            for revision, revision_id in existing.items()
         )
+        now = time.time()
+        if revising and _executions_in_progress(db):
+            db.execute(
+                "INSERT INTO fastlifecycle_definition_drains VALUES (?,?) "
+                "ON CONFLICT(token) DO UPDATE SET expires_at=excluded.expires_at",
+                (token, now + _DRAIN_LEASE_SECONDS),
+            )
+            return None
+        ids = _write_definitions(db, pending_jobs, existing)
+        db.execute(
+            "DELETE FROM fastlifecycle_definition_drains "
+            "WHERE token=? OR expires_at<=?",
+            (token, now),
+        )
+        return ids
 
 
-def _require_idle(db: Connection) -> None:
-    # The caller holds SQLite's writer lock before checking for accepted work.
-    unfinished = db.execute(
-        "SELECT 'flow command' AS kind,id,status FROM fastlifecycle_flow_queue "
-        "WHERE status IN ('pending','running','uncertain') "
-        "UNION ALL SELECT 'process',id,status FROM fastlifecycle_processes "
-        "WHERE status IN ('pending','running','draining','uncertain') "
-        "UNION ALL SELECT 'process job',id,status FROM fastlifecycle_process_jobs "
-        "WHERE status IN ('running','uncertain') LIMIT 1"
-    ).fetchone()
-    if unfinished is not None:
-        raise FlowError(
-            "Cannot deploy DAG changes while the database has unfinished work: "
-            f"{unfinished['kind']} {unfinished['id']} is {unfinished['status']!r}. "
-            "Drain queued work or resolve uncertain attempts, "
-            "then retry the deployment."
-        )
+def _executions_in_progress(db: Connection) -> bool:
+    return (
+        db.execute(
+            "SELECT 1 FROM fastlifecycle_flow_queue "
+            "WHERE status IN ('running','uncertain') "
+            "UNION ALL SELECT 1 FROM fastlifecycle_processes "
+            "WHERE status IN ('running','draining','uncertain') "
+            "UNION ALL SELECT 1 FROM fastlifecycle_process_jobs "
+            "WHERE status IN ('running','uncertain') LIMIT 1"
+        ).fetchone()
+        is not None
+    )
 
 
 def publish_definitions(
     db: Connection,
     jobs: Iterable[JobContract],
     revisions: Iterable[DagRevision],
-    *,
-    deploying: bool = False,
 ) -> dict[DagRevision, int]:
     """Register definitions within an existing SQLite write transaction."""
+    return _write_definitions(
+        db, _new_job_contracts(db, jobs), _revision_ids(db, revisions)
+    )
+
+
+def _new_job_contracts(
+    db: Connection, jobs: Iterable[JobContract]
+) -> list[JobContract]:
+    pending: dict[str, JobContract] = {}
+    for job in dict.fromkeys(jobs):
+        first = pending.get(job.name)
+        row = db.execute(
+            "SELECT first_version,contract_json FROM fastlifecycle_job_contracts "
+            "WHERE name=?",
+            (job.name,),
+        ).fetchone()
+        if row is None and first is None:
+            pending[job.name] = job
+            continue
+        version, contract = (
+            (first.version, first.contract_json) if first is not None else row
+        )
+        if contract != job.contract_json:
+            raise FlowInputError(
+                f"Job {job.name!r} version {job.version!r} changes the stored contract "
+                f"from version {version!r}. Give the changed job a new "
+                "name and keep the previous job available for unfinished executions."
+            )
+    return list(pending.values())
+
+
+def _revision_values(revision: DagRevision) -> tuple[str, ...]:
+    return (
+        revision.entity_type,
+        revision.flow,
+        revision.flow_version,
+        revision.graph_json,
+        revision.output_json,
+        revision.flow_contract_json,
+    )
+
+
+def _revision_ids(
+    db: Connection, revisions: Iterable[DagRevision]
+) -> dict[DagRevision, int | None]:
+    ids: dict[DagRevision, int | None] = {}
+    for revision in dict.fromkeys(revisions):
+        row = db.execute(
+            "SELECT id FROM fastlifecycle_dag_revisions WHERE entity_type=? AND flow=? "
+            "AND flow_version=? AND graph_json=? AND output_json=? "
+            "AND flow_contract_json=?",
+            _revision_values(revision),
+        ).fetchone()
+        ids[revision] = None if row is None else int(row["id"])
+    return ids
+
+
+def _write_definitions(
+    db: Connection, jobs: list[JobContract], revisions: dict[DagRevision, int | None]
+) -> dict[DagRevision, int]:
     migration_id: int | None = None
 
     def migration() -> int:
@@ -111,64 +250,20 @@ def publish_definitions(
             assert migration_id is not None
         return migration_id
 
-    for job in dict.fromkeys(jobs):
-        row = db.execute(
-            "SELECT first_version,contract_json FROM fastlifecycle_job_contracts "
-            "WHERE name=?",
-            (job.name,),
-        ).fetchone()
-        if row is None:
-            db.execute(
-                "INSERT INTO fastlifecycle_job_contracts VALUES (?,?,?,?)",
-                (job.name, job.version, job.contract_json, migration()),
-            )
-        elif row["contract_json"] != job.contract_json:
-            raise FlowInputError(
-                f"Job {job.name!r} version {job.version!r} changes the stored contract "
-                f"from version {row['first_version']!r}. Give the changed job a new "
-                "name and keep the previous job available for unfinished executions."
-            )
-    proposed = dict.fromkeys(revisions)
-    previously_registered = (
-        {
-            row["entity_type"]
-            for row in db.execute(
-                "SELECT DISTINCT entity_type FROM fastlifecycle_dag_revisions "
-                "WHERE entity_type != ''"
-            )
-        }
-        if deploying and proposed
-        else set()
-    )
-    ids: dict[DagRevision, int] = {}
-    for revision in proposed:
-        values = (
-            revision.entity_type,
-            revision.flow,
-            revision.flow_version,
-            revision.graph_json,
-            revision.output_json,
-            revision.flow_contract_json,
+    for job in jobs:
+        db.execute(
+            "INSERT INTO fastlifecycle_job_contracts VALUES (?,?,?,?)",
+            (job.name, job.version, job.contract_json, migration()),
         )
-        row = db.execute(
-            "SELECT id FROM fastlifecycle_dag_revisions WHERE entity_type=? AND flow=? "
-            "AND flow_version=? AND graph_json=? AND output_json=? "
-            "AND flow_contract_json=?",
-            values,
-        ).fetchone()
-        if row is None:
-            if revision.entity_type in previously_registered:
-                _require_idle(db)
-                # The writer lock keeps the database idle for the remaining writes.
-                previously_registered.clear()
+    ids: dict[DagRevision, int] = {}
+    for revision, revision_id in revisions.items():
+        if revision_id is None:
             revision_id = db.execute(
                 "INSERT INTO fastlifecycle_dag_revisions(entity_type,flow,flow_version,"
                 "graph_json,output_json,flow_contract_json,migration_id) "
                 "VALUES (?,?,?,?,?,?,?)",
-                (*values, migration()),
+                (*_revision_values(revision), migration()),
             ).lastrowid
             assert revision_id is not None
-        else:
-            revision_id = int(row["id"])
         ids[revision] = revision_id
     return ids

@@ -510,21 +510,23 @@ job versions used by those processes through completion. A flow that returns
 it attaches the process. Bump that flow's version when its graph selection
 logic changes so queued commands still run through the previous builder.
 
-Startup runs a definition migration against the shared SQLite database before
-starting workers. To publish a new declared revision for an entity that already
-has DAG definitions, drain unfinished flows and processes across the shared
-database. This includes a flow rename or a change to its graph. Pending work,
-running attempts, and unresolved executions block publication. The candidate
-service reports the blocking record and can be restarted once the database is
-idle. Existing revisions can still run during the drain.
+Startup schedules a definition migration against the shared SQLite database.
+When a deployment changes a registered entity's DAGs, including a flow rename,
+it waits for running flows and processes to settle. Services can still enqueue
+commands and processes against registered definitions. Pending executions stay
+queued until publication completes. Workers can keep claiming steps of flows
+and processes that already started, and coordinators can finalize them. Keep
+the services that provide those definitions running through the drain. Resolve
+uncertain executions for the deployment to proceed.
 
-The same write transaction checks for unfinished work and publishes the new
-definitions. While it holds the SQLite writer lock, other instances wait to
-enqueue flows, create processes, or claim work, up to their configured SQLite
-timeout. The lock releases on commit or rollback. Identical registrations
-reuse their revision, and a contract collision rolls back the whole migration.
-Standalone processes and dynamic `FlowPlan` graphs register their revisions in
-the transaction that creates the process.
+The drain pauses new claims through a shared SQLite record with a renewable
+lease. On shutdown the waiting service releases its lease. If the service
+stops unexpectedly, its lease expires and queued work can resume. The same
+write transaction checks for remaining executions, publishes the definitions,
+and removes the deployment's claim pause. Identical registrations reuse their
+revision. A contract collision aborts startup. Standalone processes and dynamic
+`FlowPlan` graphs register their revisions in the transaction that creates the
+process.
 
 The database records each committed definition migration in
 `fastlifecycle_definition_migrations`, each registered contract in
@@ -755,6 +757,8 @@ to attach their process. Earlier schemas did not save their declaration at
 enqueue time. Already attached processes retain their saved graphs, results,
 and attempts. Bring their original application definitions to the first v11
 deployment. Subsequent DAG changes use the startup definition migration.
+SQLite schema v12 adds the shared pause used to drain running executions before
+publishing changes.
 
 ### Persistence semantics and limits
 

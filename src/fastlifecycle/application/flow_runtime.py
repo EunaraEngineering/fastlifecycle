@@ -62,7 +62,6 @@ class FlowRuntime:
     """Run the coordinator and workers for the lifetime of the application loop."""
 
     def __init__(self, storage: SQLiteStorage, execution: Execution) -> None:
-        self._storage = storage
         self.coordinator = _DiscoveredCoordinator(
             _DiscoveredScheduler(storage), execution
         )
@@ -77,7 +76,7 @@ class FlowRuntime:
         if (
             self._stop is not None
             and flow._dag is not None
-            and (flow, version) not in self.coordinator._dag_revision_ids
+            and flow not in self.coordinator._declared_dags
         ):
             raise FlowError(f"Load DAG flow {flow.name!r} before starting the service.")
         return version
@@ -85,20 +84,26 @@ class FlowRuntime:
     async def serve(self) -> None:
         if self._stop is not None:
             raise FlowError("The lifecycle service is already running.")
-        self._storage.check_compatible()
-        self.coordinator._prepare_declared_dags()
         stop = self._stop = asyncio.Event()
         stopped = self._stopped = asyncio.Event()
-        scheduler = self.coordinator.scheduler
-        daemons = (
-            self.coordinator.run_one,
-            self.coordinator.run_one,
-            Worker(scheduler).run_one,
-            Worker(scheduler).run_one,
-        )
-        tasks = [asyncio.create_task(self._poll(run_one, stop)) for run_one in daemons]
+        tasks: list[asyncio.Task[None]] = []
         try:
-            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            if (
+                await self.coordinator._prepare_declared_dags(stop)
+                and not stop.is_set()
+            ):
+                scheduler = self.coordinator.scheduler
+                daemons = (
+                    self.coordinator.run_one,
+                    self.coordinator.run_one,
+                    Worker(scheduler).run_one,
+                    Worker(scheduler).run_one,
+                )
+                tasks = [
+                    asyncio.create_task(self._poll(run_one, stop))
+                    for run_one in daemons
+                ]
+                await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         finally:
             stop.set()
             try:

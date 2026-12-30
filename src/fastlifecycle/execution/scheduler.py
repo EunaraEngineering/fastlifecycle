@@ -183,11 +183,11 @@ class Scheduler:
     def _deployment_jobs(self) -> tuple[JobDefinition[..., Any], ...]:
         return tuple(self._available_jobs().values())
 
-    def _deploy(self, jobs: tuple[JobDefinition[..., Any], ...]) -> None:
+    async def _deploy(self, jobs: tuple[JobDefinition[..., Any], ...]) -> None:
         from fastlifecycle.persistence.definition_sqlite import deploy_definitions
 
         if jobs != self._deployed_jobs:
-            deploy_definitions(
+            await deploy_definitions(
                 self._storage.storage,
                 jobs,
                 (),
@@ -327,7 +327,7 @@ class Worker:
         """Execute one available job; return false when no job is ready."""
         jobs = self.scheduler._available_jobs()
         if tuple(jobs.values()) != self.scheduler._deployed_jobs:
-            await asyncio.to_thread(self.scheduler._deploy, tuple(jobs.values()))
+            await self.scheduler._deploy(tuple(jobs.values()))
         claim = await asyncio.to_thread(
             self.scheduler._storage.claim,
             jobs.keys(),

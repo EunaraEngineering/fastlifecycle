@@ -141,7 +141,7 @@ class FlowCoordinator:
             self._dispatch_versions[flow] = version
             self._deployed = False
 
-    def _prepare_declared_dags(self) -> None:
+    async def _prepare_declared_dags(self, stop: asyncio.Event | None = None) -> bool:
         from fastlifecycle.persistence.definition_sqlite import deploy_definitions
 
         jobs = self.scheduler._deployment_jobs()
@@ -155,7 +155,7 @@ class FlowCoordinator:
                     declared = self._compile_declared_dag(flow)
                 except FlowInputError:
                     # Report a stored job collision even if it also breaks an edge.
-                    deploy_definitions(
+                    await deploy_definitions(
                         self._store.storage, jobs, (), new_job_names=set()
                     )
                     raise
@@ -170,14 +170,21 @@ class FlowCoordinator:
                 for flow, _ in revisions
                 for job in self._declared_dags[flow].plan.jobs
             }
-        ids = deploy_definitions(
-            self._store.storage, jobs, revisions.values(), new_job_names=new_job_names
+        ids = await deploy_definitions(
+            self._store.storage,
+            jobs,
+            tuple(revisions.values()),
+            new_job_names=new_job_names,
+            stop=stop,
         )
+        if ids is None:
+            return False
         self._dag_revision_ids = {
             key: ids[revision] for key, revision in revisions.items()
         }
         self.scheduler._deployed_jobs = tuple(self.scheduler._available_jobs().values())
         self._deployed = True
+        return True
 
     def _compile_declared_dag(self, flow: Flow) -> _DeclaredDag:
         assert flow._dag is not None and flow.owner is not None
@@ -219,7 +226,7 @@ class FlowCoordinator:
         revision_id = None
         if flow._dag is not None:
             if not self._deployed or (flow, version) not in self._dag_revision_ids:
-                self._prepare_declared_dags()
+                await self._prepare_declared_dags()
             revision_id = self._dag_revision_ids[flow, version]
         storage = self._store.storage
         await asyncio.to_thread(storage.check_compatible)
@@ -399,7 +406,7 @@ class FlowCoordinator:
         """Finalize or start one compatible command. Jobs run in separate workers."""
         await asyncio.to_thread(self._store.storage.check_compatible)
         if not self._deployed:
-            self._prepare_declared_dags()
+            await self._prepare_declared_dags()
         registered = self._available_flows()
         flows = {
             (*key, self._dag_revision_ids.get((flow, key[2]))): flow

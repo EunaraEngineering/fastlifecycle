@@ -31,7 +31,7 @@ from fastlifecycle.domain.errors import (
 from fastlifecycle.domain.serialization import decode_json as _decode
 from fastlifecycle.domain.serialization import encode_json as _encode
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 
 def _timestamp() -> str:
@@ -213,7 +213,12 @@ class SQLiteStorage:
 
     def claim_flow(self, *, command_id: int, owner: str) -> bool:
         """Claim the first pending flow with no earlier unfinished work."""
+        from .definition_sqlite import definition_drain_active
+
         with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if definition_drain_active(connection):
+                return False
             updated = connection.execute(
                 "UPDATE fastlifecycle_flow_queue AS q "
                 "SET status = 'running', started_at = ? "
@@ -467,6 +472,11 @@ class SQLiteStorage:
 
                     migrate_definition_schema(connection)
                     version = 11
+                if version < 12:
+                    from .definition_sqlite import migrate_definition_drain_schema
+
+                    migrate_definition_drain_schema(connection)
+                    version = 12
                 connection.execute("DELETE FROM fastlifecycle_schema_version")
                 connection.execute(
                     "INSERT INTO fastlifecycle_schema_version(version) VALUES (?)",
