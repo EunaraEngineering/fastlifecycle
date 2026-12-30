@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from fastlifecycle.domain.errors import FlowInputError
+from fastlifecycle.domain.errors import FlowError, FlowInputError
 from fastlifecycle.execution.definitions import JobContract
 
 from .sqlite import _timestamp
@@ -66,11 +66,36 @@ def deploy_definitions(
             }
             names = known | new_job_names
             jobs = (job for job in jobs if job.name in names)
-        return publish_definitions(db, map(JobContract.describe, jobs), revisions)
+        return publish_definitions(
+            db, map(JobContract.describe, jobs), revisions, deploying=True
+        )
+
+
+def _require_idle(db: Connection) -> None:
+    # The caller holds SQLite's writer lock before checking for accepted work.
+    unfinished = db.execute(
+        "SELECT 'flow command' AS kind,id,status FROM fastlifecycle_flow_queue "
+        "WHERE status IN ('pending','running','uncertain') "
+        "UNION ALL SELECT 'process',id,status FROM fastlifecycle_processes "
+        "WHERE status IN ('pending','running','draining','uncertain') "
+        "UNION ALL SELECT 'process job',id,status FROM fastlifecycle_process_jobs "
+        "WHERE status IN ('running','uncertain') LIMIT 1"
+    ).fetchone()
+    if unfinished is not None:
+        raise FlowError(
+            "Cannot deploy DAG changes while the database has unfinished work: "
+            f"{unfinished['kind']} {unfinished['id']} is {unfinished['status']!r}. "
+            "Drain queued work or resolve uncertain attempts, "
+            "then retry the deployment."
+        )
 
 
 def publish_definitions(
-    db: Connection, jobs: Iterable[JobContract], revisions: Iterable[DagRevision]
+    db: Connection,
+    jobs: Iterable[JobContract],
+    revisions: Iterable[DagRevision],
+    *,
+    deploying: bool = False,
 ) -> dict[DagRevision, int]:
     """Register definitions within an existing SQLite write transaction."""
     migration_id: int | None = None
@@ -103,8 +128,20 @@ def publish_definitions(
                 f"from version {row['first_version']!r}. Give the changed job a new "
                 "name and keep the previous job available for unfinished executions."
             )
+    proposed = dict.fromkeys(revisions)
+    previously_registered = (
+        {
+            row["entity_type"]
+            for row in db.execute(
+                "SELECT DISTINCT entity_type FROM fastlifecycle_dag_revisions "
+                "WHERE entity_type != ''"
+            )
+        }
+        if deploying and proposed
+        else set()
+    )
     ids: dict[DagRevision, int] = {}
-    for revision in dict.fromkeys(revisions):
+    for revision in proposed:
         values = (
             revision.entity_type,
             revision.flow,
@@ -120,6 +157,10 @@ def publish_definitions(
             values,
         ).fetchone()
         if row is None:
+            if revision.entity_type in previously_registered:
+                _require_idle(db)
+                # The writer lock keeps the database idle for the remaining writes.
+                previously_registered.clear()
             revision_id = db.execute(
                 "INSERT INTO fastlifecycle_dag_revisions(entity_type,flow,flow_version,"
                 "graph_json,output_json,flow_contract_json,migration_id) "

@@ -502,8 +502,8 @@ and includes nested `TypedDict` fields. Unannotated values are treated as `Any`.
 
 Job bodies and flow builders are application code. When their behavior changes,
 publish a new `@job(version=...)` or `@flow(version=...)` as appropriate. Keep
-the earlier code available while its commands or jobs are outstanding. In a
-rolling deployment, keep a coordinator for the previous declared revision
+the earlier code available while its commands or jobs are outstanding. When
+running registered revisions side by side, keep a coordinator for each revision
 until its pending commands have attached their processes. Keep workers for the
 job versions used by those processes through completion. A flow that returns
 `FlowPlan` chooses its graph when the handler runs. It saves the revision when
@@ -511,8 +511,17 @@ it attaches the process. Bump that flow's version when its graph selection
 logic changes so queued commands still run through the previous builder.
 
 Startup runs a definition migration against the shared SQLite database before
-starting workers. A write transaction serializes competing services and
-commits the deployment's new definitions as a unit. Identical registrations
+starting workers. To publish a new declared revision for an entity that already
+has DAG definitions, drain unfinished flows and processes across the shared
+database. This includes a flow rename or a change to its graph. Pending work,
+running attempts, and unresolved executions block publication. The candidate
+service reports the blocking record and can be restarted once the database is
+idle. Existing revisions can still run during the drain.
+
+The same write transaction checks for unfinished work and publishes the new
+definitions. While it holds the SQLite writer lock, other instances wait to
+enqueue flows, create processes, or claim work, up to their configured SQLite
+timeout. The lock releases on commit or rollback. Identical registrations
 reuse their revision, and a contract collision rolls back the whole migration.
 Standalone processes and dynamic `FlowPlan` graphs register their revisions in
 the transaction that creates the process.

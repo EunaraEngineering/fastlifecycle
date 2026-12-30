@@ -4,6 +4,7 @@ import asyncio
 import json
 import sqlite3
 from pathlib import Path
+from threading import Event
 from typing import TypedDict
 
 import pytest
@@ -14,6 +15,7 @@ from fastlifecycle import (
     Flow,
     FlowCoordinator,
     FlowDecision,
+    FlowError,
     FlowInputError,
     Scheduler,
     State,
@@ -26,7 +28,8 @@ from fastlifecycle import (
 )
 from fastlifecycle.application import flow_runtime
 from fastlifecycle.execution.process import Executable
-from fastlifecycle.persistence.sqlite import SQLiteStorage
+from fastlifecycle.persistence import definition_sqlite
+from fastlifecycle.persistence.sqlite import SQLiteSettings, SQLiteStorage
 
 
 class Status(State):
@@ -34,18 +37,22 @@ class Status(State):
     DONE = "done"
 
 
-def order_for(dag: Executable) -> Flow:
+def order_for(dag: Executable, *, renamed: bool = False) -> Flow:
+    def build(self: Entity, value: int) -> int:
+        return value
+
     class Order(Entity):
         state: Status = Status.NEW
 
-        @flow(is_creation=True, dag=dag)
-        def create(self, value: int) -> int:
-            return value
+        if renamed:
+            receive = flow(is_creation=True, dag=dag)(build)
+        else:
+            create = flow(is_creation=True, dag=dag)(build)
 
-    return Order.create
+    return Order.receive if renamed else Order.create
 
 
-def test_rolling_deploy_keeps_running_and_queued_dag_revisions(tmp_path: Path) -> None:
+def test_deployed_revisions_keep_running_and_queued_work(tmp_path: Path) -> None:
     async def check() -> None:
         running = asyncio.Event()
         release = asyncio.Event()
@@ -80,6 +87,8 @@ def test_rolling_deploy_keeps_running_and_queued_dag_revisions(tmp_path: Path) -
         old_coordinator.register(old_flow)
         new_coordinator = FlowCoordinator(new_scheduler)
         new_coordinator.register(new_flow)
+        old_coordinator._prepare_declared_dags()
+        new_coordinator._prepare_declared_dags()
         old_app = FastLifecycle(old_storage, flow_coordinator=old_coordinator)
         new_app = FastLifecycle(new_storage, flow_coordinator=new_coordinator)
 
@@ -153,6 +162,137 @@ def test_rolling_deploy_keeps_running_and_queued_dag_revisions(tmp_path: Path) -
             entity_type=entity_type, entity_id="old"
         )
         assert record.dag_revision_id == prior_id
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("renamed", [False, True])
+def test_dag_changes_require_unfinished_commands_to_drain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, renamed: bool
+) -> None:
+    @job
+    def finish(value: int) -> FlowDecision:
+        return stay(outcome="created", result=value)
+
+    @job
+    def normalize(value: int) -> int:
+        return value + 1
+
+    async def check() -> None:
+        path = tmp_path / "rename.db"
+        old_storage, new_storage = SQLiteStorage(path), SQLiteStorage(path)
+        old_storage.migrate()
+        old_flow = order_for(finish)
+        old_scheduler = Scheduler(old_storage)
+        old_scheduler.register(finish)
+        old_coordinator = FlowCoordinator(old_scheduler)
+        old_coordinator.register(old_flow)
+        old_app = FastLifecycle(old_storage, flow_coordinator=old_coordinator)
+        old = await old_app.dispatch(
+            old_flow, entity_id="old", idempotency_key="create", value=3
+        )
+
+        updated_flow = order_for(sequence(normalize, finish), renamed=renamed)
+        monkeypatch.setattr(flow_runtime, "_loaded_flows", lambda: [updated_flow])
+        monkeypatch.setattr(flow_runtime, "_loaded_jobs", lambda: [normalize, finish])
+        new_app = FastLifecycle(new_storage)
+        with pytest.raises(FlowError, match=r"flow command .* is 'pending'"):
+            await new_app.serve()
+        assert await old_coordinator.run_one()
+        with pytest.raises(FlowError, match=r"flow command .* is 'running'"):
+            await new_app.serve()
+        with sqlite3.connect(path) as db:
+            assert db.execute(
+                "SELECT flow FROM fastlifecycle_dag_revisions ORDER BY id"
+            ).fetchall() == [("create",)]
+            assert db.execute(
+                "SELECT COUNT(*) FROM fastlifecycle_definition_migrations"
+            ).fetchone() == (1,)
+            assert db.execute(
+                "SELECT COUNT(*) FROM fastlifecycle_job_contracts"
+            ).fetchone() == (1,)
+        assert await Worker(old_scheduler).run_one()
+        assert await old_coordinator.run_one()
+        assert (await old.wait()).result == 3
+
+        old_scheduler.register(normalize)
+        standalone = await old_scheduler.schedule(normalize, input=4)
+        with pytest.raises(FlowError, match=r"process .* is 'pending'"):
+            await new_app.serve()
+        assert await Worker(old_scheduler).run_one()
+        assert await standalone.wait() == 5
+
+        service = asyncio.create_task(new_app.serve())
+        try:
+            new = await new_app.dispatch(
+                updated_flow, entity_id="new", idempotency_key="updated", value=3
+            )
+            assert (await asyncio.wait_for(new.wait(), 5)).result == 4
+        finally:
+            await new_app.aclose()
+            await service
+        with sqlite3.connect(path) as db:
+            assert db.execute(
+                "SELECT flow FROM fastlifecycle_dag_revisions "
+                "WHERE entity_type != '' ORDER BY id"
+            ).fetchall() == [("create",), (updated_flow.name,)]
+
+    asyncio.run(check())
+
+
+def test_deployment_writer_lock_blocks_dispatch_from_another_service(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @job
+    def finish(value: int) -> FlowDecision:
+        return stay(outcome="created", result=value)
+
+    entered, release = Event(), Event()
+    check_idle = definition_sqlite._require_idle
+
+    def hold_lock(db: sqlite3.Connection) -> None:
+        check_idle(db)
+        entered.set()
+        assert release.wait(5)
+
+    async def check() -> None:
+        path = tmp_path / "locked.db"
+        store = SQLiteStorage(SQLiteSettings(path, timeout_seconds=0.05))
+        store.migrate()
+        scheduler = Scheduler(store)
+        scheduler.register(finish)
+        original = order_for(finish)
+        old = FlowCoordinator(scheduler)
+        old.register(original)
+        old._prepare_declared_dags()
+        app = FastLifecycle(store, flow_coordinator=old)
+
+        other_scheduler = Scheduler(SQLiteStorage(path))
+        other_scheduler.register(finish)
+        new = FlowCoordinator(other_scheduler)
+        new.register(order_for(finish, renamed=True))
+        monkeypatch.setattr(definition_sqlite, "_require_idle", hold_lock)
+
+        publication = asyncio.create_task(asyncio.to_thread(new._prepare_declared_dags))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+                await app.dispatch(
+                    original, entity_id="order", idempotency_key="create", value=1
+                )
+            with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+                await Worker(scheduler).run_one()
+            with sqlite3.connect(path) as db:
+                assert db.execute(
+                    "SELECT flow FROM fastlifecycle_dag_revisions"
+                ).fetchall() == [("create",)]
+        finally:
+            release.set()
+            await publication
+        execution = await app.dispatch(
+            original, entity_id="order", idempotency_key="create", value=1
+        )
+        assert await execution.status() == ("pending", None)
 
     asyncio.run(check())
 
