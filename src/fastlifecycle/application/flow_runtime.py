@@ -87,23 +87,25 @@ class FlowRuntime:
         stop = self._stop = asyncio.Event()
         stopped = self._stopped = asyncio.Event()
         tasks: list[asyncio.Task[None]] = []
+
+        def start_workers() -> None:
+            if tasks or stop.is_set():
+                return
+            scheduler = self.coordinator.scheduler
+            daemons = (
+                self.coordinator.run_one,
+                self.coordinator.run_one,
+                Worker(scheduler).run_one,
+                Worker(scheduler).run_one,
+            )
+            for run_one in daemons:
+                task = asyncio.create_task(self._poll(run_one, stop))
+                task.add_done_callback(lambda _: stop.set())
+                tasks.append(task)
+
         try:
-            if (
-                await self.coordinator._prepare_declared_dags(stop)
-                and not stop.is_set()
-            ):
-                scheduler = self.coordinator.scheduler
-                daemons = (
-                    self.coordinator.run_one,
-                    self.coordinator.run_one,
-                    Worker(scheduler).run_one,
-                    Worker(scheduler).run_one,
-                )
-                tasks = [
-                    asyncio.create_task(self._poll(run_one, stop))
-                    for run_one in daemons
-                ]
-                await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            await self.coordinator._prepare_declared_dags(stop, on_ready=start_workers)
+            await stop.wait()
         finally:
             stop.set()
             try:

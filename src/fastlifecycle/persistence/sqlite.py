@@ -31,7 +31,7 @@ from fastlifecycle.domain.errors import (
 from fastlifecycle.domain.serialization import decode_json as _decode
 from fastlifecycle.domain.serialization import encode_json as _encode
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 
 def _timestamp() -> str:
@@ -213,21 +213,19 @@ class SQLiteStorage:
 
     def claim_flow(self, *, command_id: int, owner: str) -> bool:
         """Claim the first pending flow with no earlier unfinished work."""
-        from .definition_sqlite import definition_drain_active
+        from .definition_sqlite import _FLOW_DRAIN
 
         with self._connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            if definition_drain_active(connection):
-                return False
             updated = connection.execute(
                 "UPDATE fastlifecycle_flow_queue AS q "
                 "SET status = 'running', started_at = ? "
                 "WHERE q.id = ? AND q.owner = ? AND q.status = 'pending' "
                 "AND q.flow_version IS NULL "
+                f"AND NOT EXISTS ({_FLOW_DRAIN}) "
                 "AND NOT EXISTS (SELECT 1 FROM fastlifecycle_flow_queue AS p "
                 "WHERE p.entity_type = q.entity_type AND p.entity_id = q.entity_id "
                 "AND p.id < q.id AND p.status IN ('pending', 'running', 'uncertain'))",
-                (_timestamp(), command_id, owner),
+                (_timestamp(), command_id, owner, time.time()),
             ).rowcount
             return updated == 1
 
@@ -477,6 +475,11 @@ class SQLiteStorage:
 
                     migrate_definition_drain_schema(connection)
                     version = 12
+                if version < 13:
+                    from .definition_sqlite import migrate_scoped_definition_drains
+
+                    migrate_scoped_definition_drains(connection)
+                    version = 13
                 connection.execute("DELETE FROM fastlifecycle_schema_version")
                 connection.execute(
                     "INSERT INTO fastlifecycle_schema_version(version) VALUES (?)",

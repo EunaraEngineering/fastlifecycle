@@ -26,6 +26,7 @@ from .service import FastLifecycle, _apply_decision, _dispatch_result, _entity_t
 
 if TYPE_CHECKING:
     import sqlite3
+    from collections.abc import Callable
 
     from fastlifecycle.domain.entity import JobDefinition
     from fastlifecycle.execution.scheduler import ProcessExecution, Scheduler
@@ -141,10 +142,17 @@ class FlowCoordinator:
             self._dispatch_versions[flow] = version
             self._deployed = False
 
-    async def _prepare_declared_dags(self, stop: asyncio.Event | None = None) -> bool:
+    async def _prepare_declared_dags(
+        self,
+        stop: asyncio.Event | None = None,
+        *,
+        requested: tuple[Flow, str] | None = None,
+        on_ready: Callable[[], None] | None = None,
+    ) -> bool:
         from fastlifecycle.persistence.definition_sqlite import deploy_definitions
 
         jobs = self.scheduler._deployment_jobs()
+        available_jobs = tuple(self.scheduler._available_jobs().values())
         revisions: dict[tuple[Flow, str], DagRevision] = {}
         for key, flow in self._available_flows().items():
             if flow._dag is None:
@@ -170,20 +178,30 @@ class FlowCoordinator:
                 for flow, _ in revisions
                 for job in self._declared_dags[flow].plan.jobs
             }
+
+        def enable(available: dict[DagRevision, int]) -> None:
+            self._dag_revision_ids.update(
+                (key, available[revision])
+                for key, revision in revisions.items()
+                if revision in available
+            )
+            self.scheduler._deployed_jobs = available_jobs
+            self._deployed = True
+            if on_ready is not None:
+                on_ready()
+
         ids = await deploy_definitions(
             self._store.storage,
             jobs,
             tuple(revisions.values()),
             new_job_names=new_job_names,
             stop=stop,
+            requested=None if requested is None else revisions[requested],
+            on_wait=enable if on_ready is not None else None,
         )
         if ids is None:
             return False
-        self._dag_revision_ids = {
-            key: ids[revision] for key, revision in revisions.items()
-        }
-        self.scheduler._deployed_jobs = tuple(self.scheduler._available_jobs().values())
-        self._deployed = True
+        enable(ids)
         return True
 
     def _compile_declared_dag(self, flow: Flow) -> _DeclaredDag:
@@ -226,7 +244,7 @@ class FlowCoordinator:
         revision_id = None
         if flow._dag is not None:
             if not self._deployed or (flow, version) not in self._dag_revision_ids:
-                await self._prepare_declared_dags()
+                await self._prepare_declared_dags(requested=(flow, version))
             revision_id = self._dag_revision_ids[flow, version]
         storage = self._store.storage
         await asyncio.to_thread(storage.check_compatible)

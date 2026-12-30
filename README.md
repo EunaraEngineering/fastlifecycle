@@ -511,13 +511,20 @@ it attaches the process. Bump that flow's version when its graph selection
 logic changes so queued commands still run through the previous builder.
 
 Startup schedules a definition migration against the shared SQLite database.
-When a deployment changes a registered entity's DAGs, including a flow rename,
-it waits for running flows and processes to settle. Services can still enqueue
-commands and processes against registered definitions. Pending executions stay
-queued until publication completes. Workers can keep claiming steps of flows
-and processes that already started, and coordinators can finalize them. Keep
-the services that provide those definitions running through the drain. Resolve
-uncertain executions for the deployment to proceed.
+When a deployment changes a registered DAG, it pauses new starts of that flow
+by entity type and flow name, across all instances that share the database.
+For example, changing `Order.fulfill` lets `Order.report` and standalone
+processes keep running while existing `fulfill` executions settle. The queue
+still runs commands in acceptance order for each entity ID. If a paused
+`fulfill` is ahead of `report` for the same order, `report` waits its turn.
+
+Services can still enqueue commands for registered definitions. Workers can
+keep claiming jobs of flows that already started, and coordinators can finalize
+them. Keep the services that provide those definitions running through the
+drain. Uncertain executions of the affected flows need resolution before
+publication. To rename a DAG flow, declare its previous name on the replacement
+with `@flow(dag=..., replaces="fulfill")`. The first publication then pauses
+both names. Historical commands keep their original identity and revision.
 
 The drain pauses new claims through a shared SQLite record with a renewable
 lease. On shutdown the waiting service releases its lease. If the service
@@ -758,7 +765,9 @@ enqueue time. Already attached processes retain their saved graphs, results,
 and attempts. Bring their original application definitions to the first v11
 deployment. Subsequent DAG changes use the startup definition migration.
 SQLite schema v12 adds the shared pause used to drain running executions before
-publishing changes.
+publishing changes. SQLite schema v13 scopes that pause to the affected flows.
+Apply v13 with `fastlifecycle-migrate` and start v13 services before deploying
+changes that use scoped pauses.
 
 ### Persistence semantics and limits
 
